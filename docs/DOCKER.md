@@ -413,8 +413,8 @@ docker build --build-arg APP=gateway --target dev -t boilerplate/gateway:dev .  
 Build args: `APP` (required; the build fails fast without it), `NODE_VERSION` (24.21.0), `BUN_VERSION` (1.4.3),
 `ALPINE_VERSION` (3.24), `DISTROLESS_IMAGE`, `UV_THREADPOOL_SIZE` (4), `PRUNE_NODE_MODULES` (true), `TRACE_FILES`
 (true), `VCS_REF`.
-`DISTROLESS_IMAGE` defaults to `gcr.io/distroless/nodejs24-debian13:nonroot@sha256:39b0407…` (the full digest is in
-the `Dockerfile`): the multi-arch index digest, resolved 2026-11-24, so a rebuild gets the same Node and Debian packages.
+`DISTROLESS_IMAGE` defaults to `gcr.io/distroless/nodejs24-debian13:nonroot@sha256:675c532…` (the full digest is in
+the `Dockerfile`): the multi-arch index digest, resolved 2026-11-30, so a rebuild gets the same Node and Debian packages.
 The runtime Node is the distroless image's Node 24, not `NODE_VERSION` (that pins the toolchain and `runtime-alpine`);
 CI prints it. How to bump the digest: [RELEASING.md](RELEASING.md#pinned-actions-and-base-image).
 Compose builds the same targets (`APP_TARGET`, tag `boilerplate/<app>:${TAG:-local}`).
