@@ -7,9 +7,9 @@ Related: [Security](SECURITY.md#production-checklist) · [Docker](DOCKER.md) · 
 ## How to read this page
 
 - **UNTESTED** marks every step that was not run end to end in this repository. Commands were checked against the
-  pinned images' CLIs (Citus 14.2.0 on PostgreSQL 18.4, Cassandra 5.0.9, immudb 1.11.2); no backup was taken and
-  restored through them. Rehearse each procedure on a copy of your data before you need it, and write down the
-  time it took.
+  pinned images' CLIs (Citus 14.2.0 on PostgreSQL 18.4, Cassandra 5.0.9, immudb 1.11.2). Only the immudb hot
+  backup and hot restore were taken and restored through them (a probe, see [immudb](#immudb)); no other backup was.
+  Rehearse each procedure on a copy of your data before you need it, and write down the time it took.
 - The local compose stack is not a production setup ([DOCKER.md](DOCKER.md#what-is-local-only-dont-ship-this-compose-file)).
   Backing up its volumes is only useful for a development database you want to keep.
 - Not covered here: Kafka (topics are rebuilt from `docker/kafka/topics.txt`; retention decides what a consumer can
@@ -106,49 +106,77 @@ The ledger is append-only and cannot be edited: a backup is a copy of a history,
 history. Apps pin the server's signing key and `billing.ledger_trusted_state` remembers the last verified state, so
 a restore needs a step after the data comes back (the re-anchor below).
 
-**Backup.** UNTESTED. Pick one, sized to the loss you accept:
+**Backup.** Pick one, sized to the loss you accept:
 
-- A hot backup on a cadence shorter than that loss, with the server running:
+- A hot backup on a cadence shorter than that loss, with the server running (probed, see "The restore probe"):
 
   ```bash
-  immuadmin hot-backup <database> -o <file>                  # first full file
-  immuadmin hot-backup <database> -o <file> --start-tx <n>   # later: continue after a transaction already saved
+  immuadmin hot-backup <database> -o <file>                  # first file: "Backing up transactions from 1 to <n>"
+  immuadmin hot-backup <database> -o <file> --start-tx <n>   # later: start AT the last transaction already saved
   ```
 
-  `--start-tx` starts the file at a transaction id, so a later backup need not copy the whole history again.
+  `--start-tx` starts the file at a transaction id (inclusive), so a later backup need not copy the whole history
+  again. Start it at the last transaction of the previous file, not the one after: the overlap is what lets
+  `hot-restore --append` check that the file continues the restored history (it compares that transaction's
+  checksum). A file that starts one later is refused on append ("not possible to validate last transaction in DB -
+  use --force to override"); `--force` skips the check and was not probed.
   Keep the files off the immudb host. The loss window is the time since the last file.
 
 - Or synchronous replication: run a replica and start the primary with `--replication-sync-enabled` and
   `--replication-sync-acks <n>`. A transaction is then acknowledged only after `n` replicas have it, so a lost
   primary loses nothing that was acknowledged. A replica is a second copy, not a backup: it also copies a
-  mistake, so keep the hot backups too.
+  mistake, so keep the hot backups too. UNTESTED.
 
 - `immuadmin backup` (pause the server, copy the data directory, resume) also exists; it stops writes while it
-  copies, and the pinned image has no shell, so run `immuadmin` from another container or the host, against the
-  server's admin port.
+  copies. UNTESTED.
+
+The pinned image has no shell, so run `immuadmin` from the `codenotary/immuadmin` image of the same version (or a
+host binary) against the server's gRPC port (3322). Every command needs `immuadmin login immudb` first; it reads
+the password from stdin and saves a token file, so give that file a path that outlives the container:
+
+```bash
+printf '%s' "$ADMIN_PASSWORD" | docker run --rm -i -u 0 --network <server network> -v <volume>:/work \
+  codenotary/immuadmin:1.11.2 -a <server> --tokenfile /work/token login immudb
+docker run --rm -i -u 0 --network <server network> -v <volume>:/work \
+  codenotary/immuadmin:1.11.2 -a <server> --tokenfile /work/token hot-backup <database> -o /work/<file>
+```
+
+(`-u 0` because the image's user cannot write to a fresh volume.)
 
 The private signing key (`--signingKey`) is not part of the data. Back it up with your secret store, and restore
 the server **with the same key**: the apps pin the public key ([SECURITY.md](SECURITY.md#immudb-state-signing-key)).
 
-**Restore.** UNTESTED end to end.
+**Restore.** Step 2 (hot restore and the migrate job) was probed; the re-anchor and the steps after it are UNTESTED
+end to end on a restored server.
 
 1. Stop billing-service (or the monolith), so no posting or reconcile run races the restore or the re-anchor. Keep it
    stopped until the re-anchor CLI (step 4) has exited 0 or 3 (the re-anchor committed) or refused `nothing-lost`:
    the CLI runs on its own.
-2. Start a fresh immudb with the same `--signingKey` and an empty data directory, create the ledger database, then
-   check a file without writing it:
+2. Start a fresh immudb with the same `--signingKey` and an empty data directory. Do **not** create the ledger
+   database: `hot-restore` creates it (as a replica while it writes, then switches it back). Check the files first;
+   `--verify-only` takes no database name and writes nothing:
 
    ```bash
-   immuadmin hot-restore <database> -i <file> --verify-only
-   immuadmin hot-restore <database> -i <file>                 # add --append to apply a later file on top
+   immuadmin hot-restore --verify-only -i <file>              # "Backup file contains transactions from 1 to <n>"
+   immuadmin hot-restore <database> -i <file>                 # "Restored transactions from 1 to <n>"
+   immuadmin hot-restore <database> -i <later file> --append --force-replica   # each later file, in order
    ```
 
-   Or, from `immuadmin backup`, copy the saved data directory back with the server stopped.
+   A database that already exists (created by hand, empty) is refused ("database is NOT a replica") unless the
+   command adds `--force-replica`; a later file needs `--append --force-replica` for the same reason.
+
+   Or, from `immuadmin backup`, copy the saved data directory back with the server stopped (UNTESTED).
 
    Then run the app's migrate job once (`node dist/migrate.js` from the billing-service or monolith image, with
-   `LEDGER_ENABLED=true` and `IMMUDB_ADMIN_PASSWORD`): it creates the ledger's app user and its privileges on the
-   fresh server when the restore did not bring them back, and is a no-op otherwise. It is a one-off job, so the apps
-   stay stopped; without it the re-anchor CLI fails its immudb login (exit 1, nothing written).
+   `LEDGER_ENABLED=true`, `IMMUDB_ADMIN_PASSWORD` set to the fresh server's admin password, and the apps'
+   `IMMUDB_USERNAME` and `IMMUDB_PASSWORD`). It is needed: users live in the server's system database, which a
+   database hot backup does not carry, so after the restore the app user does not exist and its login fails
+   ("invalid user name or password"). The job creates the user with SELECT and INSERT only, and leaves the
+   restored ledger alone: its journal shows the files as applied, so it applies none and writes no transaction to the
+   ledger database (the state the re-anchor reads is still the restored one). A second run is a no-op. It is a
+   one-off job, so the apps stay stopped. Run it **after** the restore, never before: once it has created the
+   database, `hot-restore` refuses it ("cannot restore to non-empty database without --append flag"; with
+   `--append --force-replica`, "checksums for tx … differ").
 
 3. Leave the apps stopped (see "What R5 checks after a re-anchor" below). If one starts anyway, its next
    reconciliation reports `verification_failed` from R5, because the restored history is shorter than the trusted
@@ -225,6 +253,16 @@ again is still verified, and reported, after a later one; once posted again it v
 - Only the first run after a re-anchor lists receipts from `--lost-from`; later runs list their own window (72 hours
   back by default). An older receipt that is still not posted again is reported by that first run and is then kept
   only as its stored `verification_failed` finding.
+
+**The restore probe (2026-11-30, `codenotary/immudb:1.11.2`, `codenotary/immuadmin:1.11.2`).** Server A, with a
+signing key: the migrate job applied `billing-ledger/001_ledger.sql`; the app user wrote three rows (tx 14);
+`hot-backup` saved transactions 1 to 14. Server B, fresh, same key: the app user's login failed; the admin read the
+journal and the three rows, and the consistency proof from A's signed state (tx 14) verified with the pinned key.
+After the migrate job (applied none, skipped the file, state still tx 14), the app user logged in, read the rows,
+inserted one and was refused an UPDATE ("statement requires [UPDATE] privileges"); the proof from A's state still
+verified. Server C took the restore without the database created first, then a later file (`--start-tx 14`) with
+`--append --force-replica`, with the same results. Server D ran the migrate job before the restore, which then
+failed as step 2 says.
 
 ## Restore order and loss windows
 
