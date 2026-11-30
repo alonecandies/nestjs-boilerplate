@@ -64,20 +64,24 @@ export const DEFAULT_KAFKA_RETRY_OPTIONS: KafkaRetryOptions = {
 };
 
 /**
- * kafkajs' heartbeat rejections that mean the member must rejoin (its `isRebalancing`). kafkajs
- * commits the resolved offsets and reports the rebalance itself after the message, so further
- * heartbeats in between are pointless.
+ * Heartbeat rejections after which further heartbeats for this message are pointless: kafkajs'
+ * rebalance errors (its `isRebalancing`: it commits the resolved offsets and rejoins after the
+ * message), `UNKNOWN_MEMBER_ID` (the coordinator dropped the member; kafkajs rejoins with a new
+ * member id after the message) and `FENCED_INSTANCE_ID` (another consumer took this static
+ * member's instance id).
  */
-const REBALANCE_ERROR_TYPES: ReadonlySet<unknown> = new Set([
+const STOP_HEARTBEAT_ERROR_TYPES: ReadonlySet<unknown> = new Set([
   'REBALANCE_IN_PROGRESS',
   'NOT_COORDINATOR_FOR_GROUP',
   'ILLEGAL_GENERATION',
+  'UNKNOWN_MEMBER_ID',
+  'FENCED_INSTANCE_ID',
 ]);
 
-const isRebalanceError = (error: unknown): boolean =>
+const stopsHeartbeats = (error: unknown): boolean =>
   typeof error === 'object' &&
   error !== null &&
-  REBALANCE_ERROR_TYPES.has((error as { type?: unknown }).type);
+  STOP_HEARTBEAT_ERROR_TYPES.has((error as { type?: unknown }).type);
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -112,8 +116,9 @@ export function isRetriableKafkaHandlerError(error: unknown): boolean {
  *   settles it counts in `kafka_consumer_abandoned_attempts{topic}`.
  * - **Heartbeat.** `KafkaContext.getHeartbeat()` is called at the start and then every
  *   `KAFKA_HEARTBEAT_INTERVAL_MS` (3 s) until the work ends. A rejection changes no outcome (logged
- *   at debug); after a rebalance-type rejection the heartbeats stop, and kafkajs rejoins after the
- *   message. A context without the function (a unit fake) skips heartbeats.
+ *   at debug); after a rebalance-type, `UNKNOWN_MEMBER_ID` or `FENCED_INSTANCE_ID` rejection the
+ *   heartbeats stop, and kafkajs rejoins (or fails) after the message. A context without the
+ *   function (a unit fake) skips heartbeats.
  * With the dead-letter send deadline (5 s), one message holds its consumer for at most 45 s, well
  * within the session (heartbeats) and the 60 s rebalance timeout.
  *
@@ -211,7 +216,7 @@ export class KafkaRetryInterceptor implements NestInterceptor {
     const stop = () => clearInterval(interval);
     const failed = (error: unknown): void => {
       this.logger.debug(`Heartbeat during ${source} failed: ${messageOf(error)}`);
-      if (isRebalanceError(error)) stop();
+      if (stopsHeartbeats(error)) stop();
     };
     const beat = (): void => {
       try {

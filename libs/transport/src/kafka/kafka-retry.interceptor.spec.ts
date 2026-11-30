@@ -411,6 +411,29 @@ describe('KafkaRetryInterceptor: one budget for all of a message, heartbeats mea
     },
   );
 
+  it.each([
+    ['UNKNOWN_MEMBER_ID', 'The coordinator is not aware of this member'],
+    ['FENCED_INSTANCE_ID', 'The broker rejected this static consumer since another consumer'],
+  ])(
+    'stops heartbeating after a %s rejection (the member is gone until it rejoins)',
+    async (type, message) => {
+      vi.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
+      const heartbeat = vi.fn(() => Promise.reject(Object.assign(new Error(message), { type })));
+      const ok: CallHandler = { handle: () => defer(after(10_000, () => Promise.resolve('ok'))) };
+      const outcome = watch(
+        lastValueFrom(
+          new KafkaRetryInterceptor().intercept(
+            executionContext('rpc', kafkaContext(heartbeat)),
+            ok,
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(outcome).toEqual({ settled: true, value: 'ok' });
+      expect(heartbeat).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('skips heartbeats for a context without the function (a unit fake), and leaves no timer', async () => {
     const ok: CallHandler = { handle: () => defer(after(5_000, () => Promise.resolve('ok'))) };
     const outcome = watch(
