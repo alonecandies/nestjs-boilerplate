@@ -1,15 +1,18 @@
 import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
 import type { ApolloDriverConfig } from '@nestjs/apollo';
+import { Logger } from '@nestjs/common';
 import type { BuildSchemaOptions } from '@nestjs/graphql';
 import {
   ErrorCode,
   isMaintenanceEnabled,
+  MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS,
   type MaintenanceModeSwitch,
   maintenanceProblem,
 } from '@platform/common';
 import type { AppConfig, GraphqlConfig } from '@platform/config';
 import { createClientIpResolver } from '@platform/redis';
 import { type DocumentNode, GraphQLError, parse } from 'graphql';
+import { throttle } from 'lodash-es';
 import type { GraphqlWsAuthHandlers } from './auth/subscription-auth.js';
 import { isWsContext } from './context/gql-context.js';
 import {
@@ -39,7 +42,9 @@ export interface ApolloConfigDeps {
   /**
    * The maintenance switch the HTTP middleware reads (`AppGraphqlModule` passes the app's
    * `MAINTENANCE_MODE`, read at run time): on, graphql-ws refuses new connections and operations
-   * and closes a connection at its next event. A function is read at every check. Unset → off.
+   * and closes a connection at its next event. A function is read at every check; one that
+   * throws reads on (fails closed) and is logged at most once per
+   * `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS`, as `createMaintenanceModeReader` does. Unset → off.
    */
   maintenanceMode?: MaintenanceModeSwitch | undefined;
 }
@@ -60,7 +65,8 @@ export interface ApolloConfigDeps {
  *   `SERVICE_UNAVAILABLE` error, like the 503 REST clients get; a subscription opened before
  *   maintenance began is closed (4403, as a refused `onConnect`) at its next event, which is not
  *   delivered. An idle connection stays open until its next event or operation, or its token's
- *   expiry.
+ *   expiry. A switch function that throws reads on (the same 4403 and error, logged), never a
+ *   4500 close.
  * - **Context**: a fresh set of DataLoaders per operation; over graphql-ws also the connection's
  *   `connectionSignal`, aborted when its socket closes.
  * - **Errors**: `formatGraphqlError`, for HTTP results and for subscription events (graphql-ws
@@ -72,6 +78,7 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
   const formatError = formatGraphqlError({ exposeInternal });
   const clientIp = createClientIpResolver(app.trustProxy);
   const connections = createGraphqlWsConnectionSignals();
+  const maintenanceOn = failClosedMaintenanceRead(deps.maintenanceMode);
   return {
     path: graphql.path,
     autoSchemaFile: graphql.schemaFile ?? true,
@@ -96,7 +103,7 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
         connectionInitWaitTimeout: GRAPHQL_WS_INIT_TIMEOUT_MS,
         // Nest types `ctx.extra` as unknown; graphql-ws/use/ws supplies `{ socket, request }`.
         onConnect: (ctx) => {
-          if (!isWsContext(ctx) || isMaintenanceEnabled(deps.maintenanceMode)) return false;
+          if (!isWsContext(ctx) || maintenanceOn()) return false;
           connections.open(ctx);
           return wsAuth.onConnect(ctx);
         },
@@ -109,7 +116,7 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
         // per-operation cost budget here. Returning errors rejects the subscription.
         onSubscribe: async (ctx, _id, payload) => {
           // A connection opened before maintenance began may still subscribe: refuse it too.
-          if (isMaintenanceEnabled(deps.maintenanceMode)) return [maintenanceError()];
+          if (maintenanceOn()) return [maintenanceError()];
           if (!isWsContext(ctx) || deps.subscriptionGuard === undefined) return undefined;
           let document: DocumentNode;
           try {
@@ -128,7 +135,7 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
         },
         // Same error format (and internals hiding) for subscription events as for HTTP.
         onNext: (ctx, _id, _payload, _args, result) => {
-          if (isMaintenanceEnabled(deps.maintenanceMode)) {
+          if (maintenanceOn()) {
             closeForMaintenance(ctx);
             return undefined;
           }
@@ -136,6 +143,35 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
         },
       },
     },
+  };
+}
+
+const maintenanceLogger = new Logger('MaintenanceMode');
+
+/**
+ * Reads `mode` at every call, failing closed like `createMaintenanceModeReader`: a function that
+ * throws reads on, so graphql-ws refuses the connection (4403) instead of closing it with 4500,
+ * and the fault is logged at most once per `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS`.
+ */
+function failClosedMaintenanceRead(mode: MaintenanceModeSwitch | undefined): () => boolean {
+  const reportFault = throttle(
+    (error: unknown): void => {
+      const reason = error instanceof Error ? error.message : String(error);
+      maintenanceLogger.error(
+        `Maintenance switch unreadable, refusing WebSocket traffic as in maintenance: ${reason}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    },
+    MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS,
+    { trailing: false },
+  );
+  return () => {
+    try {
+      return isMaintenanceEnabled(mode);
+    } catch (error) {
+      reportFault(error);
+      return true;
+    }
   };
 }
 
