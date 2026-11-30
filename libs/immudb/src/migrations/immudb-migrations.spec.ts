@@ -8,12 +8,8 @@ import { ImmudbSession } from '../client/immudb-session.js';
 import { ImmudbError } from '../errors/immudb.error.js';
 import { type ImmuServiceClient, TxMode } from '../generated/immudb/schema/schema.pb.js';
 import type { ImmudbRow } from '../immudb.types.js';
-import {
-  IMMUDB_RECORD_ATTEMPTS,
-  loadImmudbMigrations,
-  runImmudbMigrations,
-  splitImmudbSql,
-} from './immudb-migrations.js';
+import { loadImmudbMigrations, runImmudbMigrations, splitImmudbSql } from './immudb-migrations.js';
+import { IMMUDB_RECORD_ATTEMPTS } from './record-retry.js';
 
 function dirWith(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'immudb-mig-'));
@@ -89,6 +85,7 @@ describe('immudb migrations', () => {
 function scriptedSession(script: { journal: ImmudbRow[][]; commits: (Error | undefined)[] }) {
   let reads = 0;
   let commits = 0;
+  let txs = 0;
   const session = {
     createDatabase: vi.fn(async () => undefined),
     createUser: vi.fn(async () => undefined),
@@ -96,8 +93,9 @@ function scriptedSession(script: { journal: ImmudbRow[][]; commits: (Error | und
     revokeSqlPrivileges: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
     exec: vi.fn(async () => undefined),
-    newTx: vi.fn(async (mode: TxMode) => `tx-${mode}`),
-    rollback: vi.fn(async () => undefined),
+    // A distinct id per transaction, so a rollback names the transaction it closes.
+    newTx: vi.fn(async (mode: TxMode) => `tx-${mode}-${++txs}`),
+    rollback: vi.fn(async (_tx: string) => undefined),
     txQuery: vi.fn(async (_tx: string, sql: string) => {
       if (!sql.includes('WHERE id = @id')) return [];
       const rows = script.journal[Math.min(reads, script.journal.length - 1)] ?? [];
@@ -177,7 +175,17 @@ describe('recording a migration while other runners record it too', () => {
       value: { applied: [], skipped: [id] },
     });
     // The failed transaction is closed before the next one opens on the same session.
-    expect(session.rollback).toHaveBeenCalledWith(`tx-${TxMode.ReadWrite}`);
+    const opened = session.newTx.mock.calls.flatMap(([mode], i) =>
+      mode === TxMode.ReadWrite ? [i] : [],
+    );
+    expect(opened).toHaveLength(2);
+    const [failed, retry] = opened.map((i) => ({
+      tx: `tx-${TxMode.ReadWrite}-${i + 1}`,
+      at: session.newTx.mock.invocationCallOrder[i] ?? 0,
+    }));
+    const closed = session.rollback.mock.calls.findIndex(([tx]) => tx === failed?.tx);
+    expect(closed).toBeGreaterThanOrEqual(0);
+    expect(session.rollback.mock.invocationCallOrder[closed]).toBeLessThan(retry?.at ?? 0);
   });
 
   it('rethrows the first error once the retry budget is spent', async () => {
@@ -187,7 +195,9 @@ describe('recording a migration while other runners record it too', () => {
       commits: [first, ...Array.from({ length: 20 }, conflict)],
     });
     const result = await run();
-    expect(result).toEqual({ status: 'rejected', reason: first });
+    expect(result.status).toBe('rejected');
+    // The same object, not an equal one: every scripted conflict compares equal with toEqual.
+    expect((result as PromiseRejectedResult).reason).toBe(first);
     expect(session.commit).toHaveBeenCalledTimes(IMMUDB_RECORD_ATTEMPTS);
   });
 
