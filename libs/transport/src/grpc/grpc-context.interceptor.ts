@@ -20,6 +20,7 @@ import {
   principalAssertionSettings,
   recordPrincipalAssertion,
 } from './grpc-principal-assertion.js';
+import { markReceivedPrincipal } from './grpc-served-principal.js';
 
 /** One warning line per minute at most for each outcome and handler. */
 const ASSERTION_WARNING_INTERVAL_MS = 60_000;
@@ -35,7 +36,9 @@ interface WarningWindow {
  *   and the service then share one id.
  * - `RPC_CLS_KEYS.CORRELATION_ID` = the caller's `x-correlation-id`, else the request id.
  * - `CLS_PRINCIPAL` = the caller's principal (B2-23); `RpcCallerContext` keys documented in
- *   `GRPC_METADATA_KEYS`. Malformed principal metadata fails the call (`INVALID_PRINCIPAL`).
+ *   `GRPC_METADATA_KEYS`. Malformed principal metadata fails the call (`INVALID_PRINCIPAL`). The
+ *   principal is marked as received on this call, so `callerContextFromCls` vouches for this
+ *   object on the service's own calls and for no other principal, not even one of the same user.
  * - `RPC_CLS_KEYS.CALLER`, the sanitized metadata (with the raw `x-principal-assertion`, which
  *   `callerContextFromCls` forwards unchanged on the service's own calls).
  *
@@ -102,7 +105,9 @@ export class GrpcContextInterceptor implements NestInterceptor {
         cls.set(CLS_ID, requestId);
         cls.set(RPC_CLS_KEYS.CORRELATION_ID, caller.correlationId ?? requestId);
         cls.set(RPC_CLS_KEYS.CALLER, caller);
-        if (principal !== undefined) cls.set(CLS_PRINCIPAL, principal);
+        // Marked for this call only: its own outgoing calls vouch for this object and no other.
+        if (principal !== undefined)
+          cls.set(CLS_PRINCIPAL, markReceivedPrincipal(principal, caller));
         tagActiveSpan({ requestId, correlationId: caller.correlationId ?? requestId });
         return next.handle().subscribe(subscriber);
       }),

@@ -144,9 +144,11 @@ send the same headers, so the edge also signs them:
   `@platform/config`, the TTL's maximum), however well signed: no gateway, old or new, signs one that long.
 - **Who is sent.** `callerContextFromCls` puts a user, tenant, roles and staff flag on an outgoing call only for a
   principal the process can vouch for: the one its own access-token verification wrote (`writePrincipal` marks it;
-  `isTokenVerified` in `@platform/common`), or, inside a gRPC call, the principal of that call (it names the incoming
-  caller's user). Any other principal (an event's actor, one set with `runWithPrincipal`) makes the call anonymous in
-  every mode, so what travels in plain headers is exactly what could be signed. The claims are computed once and used
+  `isTokenVerified` in `@platform/common`), or, inside a gRPC call, the principal `GrpcContextInterceptor` received on
+  that call: the same object, which the interceptor marks for that call. Any other principal (an event's actor, one set
+  with `runWithPrincipal`, even for the caller's own user with the same or other tenant, roles or staff flag, or the
+  principal of another call) makes the call anonymous in every mode, so what travels in plain headers is exactly what
+  could be signed. The claims are computed once and used
   for the headers and the assertion. An override sets only the request and correlation ids: its tenant, roles, staff
   flag and assertion are ignored, and a `userId` other than the vouched principal's makes the call anonymous. Each
   dropped principal or override logs a warning, at most once a minute per reason and without the user.

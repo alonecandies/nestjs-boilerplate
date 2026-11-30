@@ -19,8 +19,11 @@ import {
   EntityNotFoundException,
   ExternalServiceException,
   generateId,
+  isPrincipal,
   markTokenVerified,
   PLATFORM_TENANT_ID,
+  pickDefined,
+  runWithPrincipal,
 } from '@platform/common';
 import { type GrpcConfig, grpcConfig } from '@platform/config';
 import { protoPath as healthProtoPath } from 'grpc-health-check';
@@ -51,7 +54,11 @@ import { callerContextFromCls } from './grpc-caller-context.js';
 import { GrpcCircuitBreakers } from './grpc-circuit-breakers.js';
 import { createGrpcClientOptions } from './grpc-client.options.js';
 import { GrpcController } from './grpc-controller.decorator.js';
-import { createOutgoingMetadata, readIncomingMetadata } from './grpc-metadata.js';
+import {
+  createOutgoingMetadata,
+  type RpcCallerContext,
+  readIncomingMetadata,
+} from './grpc-metadata.js';
 import {
   configurePrincipalAssertions,
   GRPC_PRINCIPAL_ASSERTIONS_TOTAL,
@@ -92,8 +99,23 @@ interface SeenPrincipal {
   principal: unknown;
   /** The assertion this service would send on its own outgoing call. */
   forwarded: string | undefined;
+  /**
+   * The caller fields it would send under `runWithPrincipal` for the caller's user with other
+   * roles: none, since only the principal the call carried is vouched for.
+   */
+  rewritten: RpcCallerContext | undefined;
 }
 const principals: SeenPrincipal[] = [];
+
+/** The caller fields of an outgoing call's context (none for an anonymous call). */
+const callerFieldsOf = ({
+  userId,
+  tenantId,
+  roles,
+  staff,
+  principalAssertion,
+}: RpcCallerContext): RpcCallerContext =>
+  pickDefined({ userId, tenantId, roles, staff, principalAssertion });
 
 @GrpcController()
 @UsersServiceControllerMethods()
@@ -116,9 +138,16 @@ class TestUsersGrpcController implements UsersServiceController {
   }
 
   getUsersByIds(_request: GetUsersByIdsRequest): UserList {
+    const principal = this.cls.get<unknown>(CLS_PRINCIPAL);
     principals.push({
-      principal: this.cls.get<unknown>(CLS_PRINCIPAL),
+      principal,
       forwarded: callerContextFromCls(this.cls).principalAssertion,
+      rewritten: isPrincipal(principal)
+        ? runWithPrincipal(
+            createPrincipal({ userId: principal.userId, tenantId: principal.tenantId }),
+            () => callerFieldsOf(callerContextFromCls(this.cls)),
+          )
+        : undefined,
     });
     return { users: [KNOWN_USER] };
   }
@@ -336,6 +365,8 @@ describe('gRPC round trip (in-process server + ClientGrpc)', () => {
       const metadata = edgeMetadata();
       await call(users.getUsersByIds({ ids: [KNOWN_USER.id] }, metadata));
       expect(principals.at(-1)?.forwarded).toBe(assertionOf(metadata));
+      // The same user with other claims, set in code, is not the call's principal: nothing leaves.
+      expect(principals.at(-1)?.rewritten).toEqual({});
     });
 
     it('plain headers without an assertion (an old gateway) still reach the handler: missing', async () => {
@@ -347,7 +378,11 @@ describe('gRPC round trip (in-process server + ClientGrpc)', () => {
       await call(users.getUsersByIds({ ids: [KNOWN_USER.id] }, metadata));
 
       expect(await counts()).toEqual({ ...before, missing: (before['missing'] ?? 0) + 1 });
-      expect(principals.at(-1)).toEqual({ principal: asPrincipal, forwarded: undefined });
+      expect(principals.at(-1)).toEqual({
+        principal: asPrincipal,
+        forwarded: undefined,
+        rewritten: {},
+      });
     });
 
     it('a tampered claim counts invalid; the plain headers still build the principal', async () => {

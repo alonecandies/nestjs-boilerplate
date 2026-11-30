@@ -23,6 +23,7 @@ import {
   principalAssertionSettings,
   signPrincipalAssertion,
 } from './grpc-principal-assertion.js';
+import { isReceivedOn } from './grpc-served-principal.js';
 
 /**
  * Caller context for an outgoing gRPC call, built from the current nestjs-cls context:
@@ -31,9 +32,9 @@ import {
  * - `correlationId` = the chain's correlation id (see `correlationIdFromCls`).
  * - `userId`, `tenantId`, `roles`, `staff` and `principalAssertion` only for a CLS principal this
  *   process can vouch for (`isVouchable`); never from request headers. Any other principal (an
- *   event's actor, one set with `runWithPrincipal`) makes the call anonymous, in every
- *   `GRPC_PRINCIPAL_ASSERTION` mode, so what goes out in plain headers is exactly what could be
- *   signed.
+ *   event's actor, one set with `runWithPrincipal`, even for the same user) makes the call
+ *   anonymous, in every `GRPC_PRINCIPAL_ASSERTION` mode, so what goes out in plain headers is
+ *   exactly what could be signed.
  *
  * `overrides` can set the request and correlation ids. Its caller fields never widen what is
  * sent: a `userId` must name the vouched principal's user, or the call is anonymous;
@@ -80,15 +81,16 @@ const IGNORED_OVERRIDES = ['tenantId', 'roles', 'staff', 'principalAssertion'] a
 
 /**
  * True when this process can vouch for the CLS `principal`:
- * - inside a gRPC call (`incoming` set): the principal of that call, i.e. one naming the incoming
- *   caller's user;
+ * - inside a gRPC call (`incoming` set): the principal `GrpcContextInterceptor` received on that
+ *   call, the same object (`isReceivedOn`). One that only names the same user (an equal copy,
+ *   other tenant, roles or staff flag, or the principal of another call) is not;
  * - at the edge: a principal this process's own access-token verification wrote
  *   (`isTokenVerified`).
  * Every other principal is not: the actor an event envelope names (`KafkaContextInterceptor`:
  * anyone who can produce to Kafka writes it) and a principal set with `runWithPrincipal`.
  */
 function isVouchable(principal: Principal, incoming: IncomingRpcContext | undefined): boolean {
-  return incoming === undefined ? isTokenVerified(principal) : incoming.userId === principal.userId;
+  return incoming === undefined ? isTokenVerified(principal) : isReceivedOn(principal, incoming);
 }
 
 /**

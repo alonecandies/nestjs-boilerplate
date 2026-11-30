@@ -13,7 +13,6 @@ import { ClsService, ClsServiceManager } from 'nestjs-cls';
 import { register } from 'prom-client';
 import { defer, lastValueFrom, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
-import { RPC_CLS_KEYS } from '../context/transport-context.js';
 import { GRPC_METADATA_KEYS } from './grpc.constants.js';
 import { callerContextFromCls } from './grpc-caller-context.js';
 import { GrpcContextInterceptor } from './grpc-context.interceptor.js';
@@ -274,24 +273,30 @@ describe('callerContextFromCls: the edge signs, a service forwards', () => {
     });
   });
 
-  it('inside a gRPC call it forwards the received bytes and never signs, even with a key', () => {
+  it('inside a gRPC call it forwards the received bytes and never signs, even with a key', async () => {
     configurePrincipalAssertions(signer);
     const received = signPrincipalAssertion(caller, signingKey, NOW);
-    cls.run(() => {
-      cls.set(CLS_PRINCIPAL, principal);
-      cls.set(
-        RPC_CLS_KEYS.CALLER,
-        readIncomingMetadata(createOutgoingMetadata({ ...caller, principalAssertion: received })),
-      );
+    // Served through GrpcContextInterceptor, which adopts the call's principal.
+    const interceptor = new GrpcContextInterceptor(cls);
+    const serve = <T>(metadata: Metadata, handler: () => T): Promise<T> => {
+      const context = {
+        getType: () => 'rpc',
+        getClass: () => ({ name: 'UsersController' }),
+        getHandler: () => ({ name: 'getUser' }),
+        switchToRpc: () => ({ getContext: () => metadata, getData: () => ({}) }),
+      } as unknown as ExecutionContext;
+      const next: CallHandler = { handle: () => defer(() => of(handler())) };
+      return lastValueFrom(interceptor.intercept(context, next)) as Promise<T>;
+    };
+    await serve(createOutgoingMetadata({ ...caller, principalAssertion: received }), () => {
       expect(callerContextFromCls(cls).principalAssertion).toBe(received);
       expect(callerContextFromCls(cls, { userId: generateId() })).not.toHaveProperty(
         'principalAssertion',
       );
     });
-    cls.run(() => {
-      // Plain headers only (an old gateway): nothing to forward, and no signature is minted.
-      cls.set(CLS_PRINCIPAL, principal);
-      cls.set(RPC_CLS_KEYS.CALLER, readIncomingMetadata(createOutgoingMetadata(caller)));
+    // Plain headers only (an old gateway): nothing to forward, and no signature is minted.
+    await serve(createOutgoingMetadata(caller), () => {
+      expect(callerContextFromCls(cls)).toHaveProperty('userId', userId);
       expect(callerContextFromCls(cls)).not.toHaveProperty('principalAssertion');
     });
   });
