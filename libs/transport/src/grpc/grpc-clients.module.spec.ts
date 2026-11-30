@@ -39,6 +39,8 @@ describe('GrpcClientsModule.register (DI wiring, no server)', () => {
 
   afterAll(async () => {
     await app?.close();
+    // One process holds one set of principal settings: forget this app's before the next boots.
+    applyPrincipalAssertionConfig(undefined);
   });
 
   it('registers one lazily-connecting ClientGrpc per registration under its client token', () => {

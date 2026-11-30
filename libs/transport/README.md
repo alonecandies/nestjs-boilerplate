@@ -189,6 +189,9 @@ send the same headers, so the edge also signs them:
 - **Settings.** The `grpc` schema reads and parses each key (or `_FILE`) once per parse. At boot, `GrpcClientsModule`
   (module init) and `connectGrpcServer` hand the injected `grpc` namespace to `applyPrincipalAssertionConfig`, which
   builds the key objects, so a key that is not a P-256 key stops the boot instead of failing the first call.
+  One process holds one set: applying equal values again is a no-op, and applying different values throws (naming the
+  mode, TTL and key ids, never a key) and keeps the first, so a second app cannot silently relax the first one's
+  verification. `applyPrincipalAssertionConfig(undefined)` forgets the settings (an app closed, a spec reset).
   `principalAssertionSettings()` returns those; code that runs without either (unit specs) parses the environment
   once. `configurePrincipalAssertions(settings)` takes precedence while set (tests, or one process playing several
   roles).
