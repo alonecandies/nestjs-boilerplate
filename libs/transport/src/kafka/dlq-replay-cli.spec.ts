@@ -125,6 +125,7 @@ describe('runDlqReplayCli', () => {
     expect(commits).toEqual([]);
     expect(JSON.parse(printed(stdout).trim().split('\n').at(-1) ?? '{}')).toMatchObject({
       level: 'log',
+      context: 'DeadLetterReplay',
       message: `Would replay 1 record(s) from ${DLQ} to ${TOPIC}`,
     });
     expect(process.exitCode).toBe(0);

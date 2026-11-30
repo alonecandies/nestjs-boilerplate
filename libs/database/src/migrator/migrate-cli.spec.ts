@@ -49,6 +49,7 @@ describe('runMigrationsCli', () => {
     );
     expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({
       level: 'log',
+      context: 'DatabaseMigrate',
       message: 'Done: 3 applied, 3 total (platform, orders)',
     });
     expect(process.exitCode).toBeUndefined();

@@ -36,6 +36,12 @@ interface WriteSpy {
   mock: { calls: unknown[][] };
 }
 const written = (spy: WriteSpy): string => spy.mock.calls.map(([chunk]) => String(chunk)).join('');
+/** The JSON log lines (`{"level", "context", "message", ...}`) a spy recorded, in order. */
+const logLines = (spy: WriteSpy): { level?: string; context?: string; message?: string }[] =>
+  written(spy)
+    .split('\n')
+    .filter((line) => line.startsWith('{') && line.includes('"level"'))
+    .map((line) => JSON.parse(line) as { level?: string; context?: string; message?: string });
 
 describe('runLedgerReanchorCli (the dist/cli/ledger-reanchor.js body, audit fixes OPS-1)', () => {
   let stderr: WriteSpy;
@@ -192,6 +198,13 @@ describe('runLedgerReanchorCli (the dist/cli/ledger-reanchor.js body, audit fixe
     expect(written(stdout)).toContain('"status":"failed"');
     expect(`${written(stdout)}${written(stderr)}`).toMatch(/run-1 failed \(checks: R4, R5\)/);
     expect(`${written(stdout)}${written(stderr)}`).toContain('--reconcile-only');
+    expect(logLines(stderr)).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        context: 'LedgerReanchor',
+        message: expect.stringContaining('run-1 failed'),
+      }),
+    );
   });
 
   it('a re-anchor that skipped its follow-up run (lost-from inside the grace): exit 0, the result printed, the hourly run named', async () => {
@@ -210,6 +223,13 @@ describe('runLedgerReanchorCli (the dist/cli/ledger-reanchor.js body, audit fixe
     expect(written(stdout)).toContain('"reason":"lost-from-in-grace"');
     expect(`${written(stdout)}${written(stderr)}`).toContain(
       'the hourly reconciliation covers the window',
+    );
+    expect(logLines(stdout)).toContainEqual(
+      expect.objectContaining({
+        level: 'log',
+        context: 'LedgerReanchor',
+        message: expect.stringContaining('the hourly reconciliation covers the window'),
+      }),
     );
   });
 
