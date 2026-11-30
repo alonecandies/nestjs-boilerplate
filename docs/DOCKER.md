@@ -630,9 +630,12 @@ pinned to a commit SHA. The gates: [RELEASING.md](RELEASING.md#ci-pipeline). Tes
   stores with testcontainers: Citus (Postgres), Cassandra, Kafka, immudb, RustFS and fake-gcs-server. Redis comes from a
   job service container (`REDIS_URL=redis://localhost:6379`). A step first pulls every image the specs start
   (`node scripts/int-images.mjs` lists them: the image constants plus the testcontainers Ryuk reaper, read from the
-  installed `testcontainers`, so it runs after `bun install`), so no hook timeout is spent on a download.
+  installed `testcontainers`, so it runs after `bun install`), so no hook timeout is spent on a download. When
+  `TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX` is set and non-empty, each image that names no registry is listed as
+  testcontainers will pull it (the prefix put in front, Ryuk included); unset, the images are listed as written.
 - **image** (matrix of the 6 apps): `docker buildx` of the `runtime` target, not pushed, GitHub Actions cache per app,
-  then a Trivy scan of its OS packages (fixable HIGH and CRITICAL fail the job) and the runtime `node --version`.
+  then a Trivy scan of its OS packages (fixable HIGH and CRITICAL) and for secrets (HIGH and CRITICAL), either of
+  which fails the job ([Image gate](RELEASING.md#image-gate)), and the runtime `node --version`.
 - **topology** (matrix `monolith`, `microservices`; needs `image`): loads the images the `image` job saved as
   artifacts and runs `node scripts/docker/check-topology.ts up <topology>` (see below).
 - **compose**: `scripts/docker/validate-compose.sh` (`docker compose config` for every profile combination + one `api`

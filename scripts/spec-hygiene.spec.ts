@@ -81,14 +81,28 @@ const ELAPSED_UPPER_BOUND =
 
 /**
  * `await new Promise((resolve) => setTimeout(resolve, 20))` and the like: a fixed sleep, with any
- * name for the resolver and with or without braces around the body.
+ * name for the resolver, more or typed parameters (`(resolve, reject)`, `(resolve: () => void)`),
+ * with or without braces around the body, and with the resolver passed or called with no value
+ * (`setTimeout(() => resolve(), 20)`). A timer that settles with a value (`resolve('hung')`) is a
+ * deadline raced against a signal, not a sleep.
  */
 const FIXED_SLEEP =
-  /new Promise(?:<[^>]*>)?\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*\{?\s*setTimeout\(\s*\1\s*,/;
+  /new Promise(?:<[^>]*>)?\(\s*\(?\s*(\w+)\b[^;{}]*?=>\s*\{?\s*setTimeout\(\s*(?:\1|\(\)\s*=>\s*\{?\s*\1\(\s*\)\s*;?\s*\}?)\s*,/;
 
 /** `setTimeout` imported from `node:timers/promises` (named or through a namespace): a sleep. */
 const TIMERS_PROMISES_SLEEP =
   /\bimport\s*(?:\{[^}]*\bsetTimeout\b[^}]*\}|\*\s*as\s+\w+)\s*from\s*['"](?:node:)?timers\/promises['"]/;
+
+/** A default import of `node:timers/promises` whose `setTimeout` is then called: a sleep. */
+const TIMERS_PROMISES_DEFAULT_SLEEP =
+  /\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.setTimeout\(/;
+
+/**
+ * The repository's own helper, `sleep` from `@platform/common` (also renamed on import), or any
+ * `sleep(` call: the same test as the sleep-free sections below.
+ */
+const SLEEP_HELPER =
+  /\bimport\s*\{[^}]*\bsleep\b[^}]*\}\s*from\s*['"]@platform\/common(?:\/[^'"]*)?['"]|\bsleep\(/;
 
 /**
  * `listen(0, ...)` or `listen({ port: 0, ... })`, then `address()`, then `close(`: the port is read
@@ -108,7 +122,10 @@ const FREE_PORT_ALLOWED = [
 
 /** Whether `text` sleeps a fixed time. */
 const sleepsFixed = (text: string): boolean =>
-  FIXED_SLEEP.test(text) || TIMERS_PROMISES_SLEEP.test(text);
+  FIXED_SLEEP.test(text) ||
+  TIMERS_PROMISES_SLEEP.test(text) ||
+  TIMERS_PROMISES_DEFAULT_SLEEP.test(text) ||
+  SLEEP_HELPER.test(text);
 
 /**
  * The files the close-then-rebind check reads: specs, anything under a test/ folder, and the
@@ -133,11 +150,31 @@ describe('spec hygiene (TEST-1)', () => {
       timersPromisesBare: "import { setTimeout } from 'timers/promises';\nawait setTimeout(300);",
       timersPromisesNamespace:
         "import * as timers from 'node:timers/promises';\nawait timers.setTimeout(300);",
+      timersPromisesDefault:
+        "import timers from 'node:timers/promises';\nawait timers.setTimeout(300);",
+      platformSleep: "import { sleep } from '@platform/common';\nawait sleep(300);",
+      platformSleepAliased: "import { sleep as pause } from '@platform/common';\nawait pause(300);",
+      resolverWithReject: 'await new Promise((resolve, reject) => setTimeout(resolve, 300));',
+      typedResolver: 'await new Promise((resolve: () => void) => setTimeout(resolve, 300));',
+      wrappedResolve: 'await new Promise((resolve) => setTimeout(() => resolve(), 300));',
+      wrappedResolveBraced:
+        'await new Promise<void>((resolve) => {\n  setTimeout(() => {\n    resolve();\n  }, 300);\n});',
     };
     const missed = Object.entries(planted).filter(([, text]) => !sleepsFixed(text));
     expect(missed.map(([form]) => form)).toEqual([]);
     expect(sleepsFixed('await waitUntil(() => seen.length > 0);')).toBe(false);
     expect(sleepsFixed("import { setImmediate } from 'node:timers/promises';")).toBe(false);
+    expect(
+      sleepsFixed("import timers from 'node:timers/promises';\nawait timers.setImmediate();"),
+    ).toBe(false);
+    expect(sleepsFixed("import { retry } from '@platform/common';\nawait retry(run);")).toBe(false);
+    // A deadline raced against the awaited signal (stream-message.handler.spec.ts): the timer only
+    // turns a hang into a failure, it does not let an absence check pass. It settles with a value.
+    expect(
+      sleepsFixed(
+        "Promise.race([drain(events), new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 1_000))]);",
+      ),
+    ).toBe(false);
   });
 
   it('the close-then-rebind rule catches a numeric and an object-form port 0 (planted)', () => {
