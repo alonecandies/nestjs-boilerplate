@@ -1,9 +1,10 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
 import { Transport } from '@nestjs/microservices';
 import { kafkaConfig } from '@platform/config';
 import { CompressionTypes, logLevel, Partitioners } from 'kafkajs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { KAFKA_DEAD_LETTER_SEND_TIMEOUT_MS } from './dead-letter.js';
 import {
   createKafkaClientConfig,
@@ -16,6 +17,8 @@ import {
 import { DEFAULT_KAFKA_RETRY_OPTIONS } from './kafka-retry.interceptor.js';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..', '..');
+
+const SOURCE_ROOTS = ['apps', 'domains', 'libs'].map((dir) => join(ROOT, dir));
 
 const cfg = kafkaConfig.parse({
   SERVICE_NAME: 'orders-service',
@@ -90,15 +93,29 @@ describe('createKafkaServerOptions', () => {
   });
 });
 
-/** The argument text of every `@KafkaConsumerController(...)` decorator in the repo's sources. */
-function consumerControllerOptions(): { file: string; args: string }[] {
+/** Directories and file suffixes that hold test code and fixtures, never a production consumer. */
+const TEST_DIRECTORIES = new Set(['test', 'tests', '__tests__', 'testing', 'fixtures', 'e2e']);
+const TEST_FILE_SUFFIXES = ['.spec.ts', '.int-spec.ts', '.e2e-spec.ts', '.test.ts'];
+
+/** True for a source file that ships: not a spec, not under a test or fixture directory. */
+function isProductionSource(relativePath: string): boolean {
+  const segments = relativePath.split(/[\\/]/);
+  const name = segments.at(-1) ?? '';
+  if (!name.endsWith('.ts') || TEST_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix))) {
+    return false;
+  }
+  return !segments.slice(0, -1).some((segment) => TEST_DIRECTORIES.has(segment));
+}
+
+/** The argument text of every `@KafkaConsumerController(...)` decorator in production sources under `roots`. */
+function consumerControllerOptions(roots: string[]): { file: string; args: string }[] {
   const found: { file: string; args: string }[] = [];
-  const walk = (dir: string): void => {
+  const walk = (dir: string, base: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (['node_modules', 'dist', 'coverage', 'generated'].includes(entry.name)) continue;
       const path = join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) {
+      if (entry.isDirectory()) walk(path, base);
+      else if (isProductionSource(relative(base, path))) {
         const text = readFileSync(path, 'utf8');
         for (const match of text.matchAll(/^@KafkaConsumerController\(/gm)) {
           // The argument runs to the matching parenthesis.
@@ -109,13 +126,29 @@ function consumerControllerOptions(): { file: string; args: string }[] {
             else if (text[end] === ')') depth -= 1;
           }
           const start = (match.index ?? 0) + match[0].length;
-          found.push({ file: relative(ROOT, path), args: text.slice(start, end - 1).trim() });
+          found.push({ file: relative(base, path), args: text.slice(start, end - 1).trim() });
         }
       }
     }
   };
-  for (const dir of ['apps', 'domains', 'libs']) walk(join(ROOT, dir));
+  for (const root of roots) walk(root, dirname(root));
   return found;
+}
+
+/**
+ * Why this spec cannot read a decorator's retry options, or undefined when it can. The options
+ * must be an object literal, with a literal `retry` object inside it: an identifier, a spread or
+ * a shorthand hides the budget this spec checks.
+ */
+function unreadableRetryOptions(args: string): string | undefined {
+  if (args === '') return undefined;
+  if (!args.startsWith('{')) return 'the options are not an object literal';
+  if (args.includes('...')) return 'the options spread another object';
+  if (/[{,]\s*retry\s*[,}]/.test(args))
+    return 'retry is a shorthand property, not an object literal';
+  const retryValue = /\bretry\s*:\s*(\S)/.exec(args)?.[1];
+  if (retryValue !== undefined && retryValue !== '{') return 'retry is not an object literal';
+  return undefined;
 }
 
 describe('consumer timing (B3-6)', () => {
@@ -134,12 +167,13 @@ describe('consumer timing (B3-6)', () => {
   });
 
   it('keeps every consumer controller: budget + dead-letter deadline + 10 s <= rebalance timeout', () => {
-    const controllers = consumerControllerOptions();
-    // Every @KafkaConsumerController in the repository: four at the time of writing.
+    const controllers = consumerControllerOptions(SOURCE_ROOTS);
+    // Every production @KafkaConsumerController in the repository: four at the time of writing.
     expect(controllers.length).toBeGreaterThanOrEqual(4);
     for (const { file, args } of controllers) {
+      // A budget this spec cannot read is a budget nobody checked: write the options as literals.
+      expect(unreadableRetryOptions(args), `${file}: ${args}`).toBeUndefined();
       const literal = /\bbudgetMs:\s*([\d_]+)\s*[,}]/.exec(args)?.[1];
-      // A budget this spec cannot read is a budget nobody checked: write it as a number literal.
       expect(args.includes('budgetMs') === (literal !== undefined), `${file}: ${args}`).toBe(true);
       const budgetMs =
         literal === undefined
@@ -150,6 +184,63 @@ describe('consumer timing (B3-6)', () => {
         `${file}: budgetMs ${budgetMs}`,
       ).toBeLessThanOrEqual(KAFKA_REBALANCE_TIMEOUT_MS);
     }
+  });
+});
+
+describe('the consumer controller scan', () => {
+  const planted: string[] = [];
+  afterEach(() => {
+    for (const dir of planted.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A throwaway `libs/` tree with the given files, scanned the way the repository is. */
+  function scanPlanted(files: Record<string, string>): { file: string; args: string }[] {
+    const base = mkdtempSync(join(tmpdir(), 'kafka-options-scan-'));
+    planted.push(base);
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(base, path)), { recursive: true });
+      writeFileSync(join(base, path), text);
+    }
+    return consumerControllerOptions([join(base, 'libs')]);
+  }
+
+  const consumer = (options: string): string =>
+    `@KafkaConsumerController(${options})\nexport class C {}\n`;
+
+  it('finds a production consumer', () => {
+    expect(scanPlanted({ 'libs/x/src/a.consumer.ts': consumer('') })).toEqual([
+      { file: join('libs', 'x', 'src', 'a.consumer.ts'), args: '' },
+    ]);
+  });
+
+  it.each([
+    'libs/x/test/a.consumer.ts',
+    'libs/x/src/testing/a.consumer.ts',
+    'libs/x/test/fixtures/a.consumer.ts',
+    'libs/x/src/a.consumer.spec.ts',
+    'libs/x/test/a.int-spec.ts',
+    'libs/x/test/a.e2e-spec.ts',
+  ])('does not count %s toward the floor', (path) => {
+    expect(scanPlanted({ [path]: consumer('') })).toEqual([]);
+  });
+
+  it.each([
+    ['an identifier', 'OPTIONS'],
+    ['a spread', '{ ...OPTIONS }'],
+    ['a retry identifier', '{ retry: RETRY }'],
+    ['a retry shorthand', '{ retry }'],
+    ['a retry shorthand after another key', '{ other: 1, retry }'],
+  ])('rejects options passed as %s', (_name, options) => {
+    expect(unreadableRetryOptions(options)).toEqual(expect.any(String));
+  });
+
+  it.each([
+    '',
+    '{}',
+    "{ retry: { onBudgetExceeded: 'redeliver' } }",
+    '{ retry: { budgetMs: 1_000 } }',
+  ])('accepts the literal options %j', (options) => {
+    expect(unreadableRetryOptions(options)).toBeUndefined();
   });
 });
 
