@@ -408,10 +408,12 @@ jitter). On each failure the retrier stops all of the consumer's fetchers, so ev
 process holds waits, sleeps without heartbeating, and restarts the fetch loop, which runs the
 message again in a new invocation with its own 45 s bound. The bound is fresh per invocation, but
 the retry count is not fresh per message: kafkajs 2.2.4 runs the whole fetch loop inside one
-retrier call, so the count and backoff build up across every error that escapes the loop (each
-rethrown message, and each fetch, heartbeat or offset-commit error that is not a rebalance or an
-`UNKNOWN_MEMBER_ID` and that kafkajs does not recover from itself) and a successful
-message does not reset them. They reset only when the consumer rejoins the group after a rebalance
+retrier call, so the count and backoff build up across every retriable error that escapes the loop
+(each rethrown message, and each fetch, heartbeat or offset-commit error that is not a rebalance or
+an `UNKNOWN_MEMBER_ID`, that kafkajs does not recover from itself and that kafkajs marks retriable)
+and a successful message does not reset them. A non-retriable one (for example
+`GROUP_AUTHORIZATION_FAILED` after an ACL change) is not retried: the consumer stops at once and does
+not restart, while the process and its readiness carry on, until the process is restarted. They reset only when the consumer rejoins the group after a rebalance
 or an `UNKNOWN_MEMBER_ID` error, or restarts. A rethrown message can therefore sleep up to 30 s on
 its first failure. The failure that finds the 8 retries spent, whichever message it comes from,
 crashes the consumer: it disconnects, restarts after the last backoff (about 30 s) and rejoins the

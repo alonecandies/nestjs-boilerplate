@@ -101,9 +101,10 @@ export interface KafkaServerOptionsExtras {
  *   `'redeliver'` budget exit, a `KafkaRetriableException`, and a dead-letter send that fails or
  *   passes 5 s. Other handler errors are dead-lettered (`KafkaDeadLetterFilter`) instead of thrown
  *   (§5.5), so they never reach it. The retrier wraps the whole fetch loop: it sleeps without
- *   heartbeats (0.3 s doubling to 30 s), and its count builds up across rethrows (and heartbeat,
- *   commit and unrecovered fetch errors) until the consumer rejoins after a rebalance or an
- *   `UNKNOWN_MEMBER_ID` error, or restarts (docs/PERFORMANCE.md, "Retry, then dead-letter").
+ *   heartbeats (0.3 s doubling to 30 s), and its count builds up across rethrows (and retriable
+ *   heartbeat, commit and unrecovered fetch errors; a non-retriable one stops the consumer for good)
+ *   until the consumer rejoins after a rebalance or an `UNKNOWN_MEMBER_ID` error, or restarts
+ *   (docs/PERFORMANCE.md, "Retry, then dead-letter").
  * - `partitionsConsumedConcurrently` parallelises across partitions and keeps per-partition order.
  * - `autoCommit` stays on: Nest 12 awaits the handler before kafkajs resolves the offset, so it is
  *   at-least-once. Handlers must be idempotent (dedupe on the envelope id).
