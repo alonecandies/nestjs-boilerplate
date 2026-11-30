@@ -343,6 +343,7 @@
       },
       "devDependencies": {
         "@nestjs/core": "catalog:",
+        "@nestjs/testing": "catalog:",
         "@platform/testing": "workspace:*",
         "@types/lodash-es": "catalog:",
         "drizzle-kit": "catalog:",
@@ -692,6 +693,7 @@
         "zod": "catalog:",
       },
       "devDependencies": {
+        "@nestjs/testing": "catalog:",
         "@types/lodash-es": "catalog:",
       },
     },

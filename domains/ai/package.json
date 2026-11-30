@@ -64,6 +64,7 @@
   "devDependencies": {
     "@platform/testing": "workspace:*",
     "@nestjs/core": "catalog:",
+    "@nestjs/testing": "catalog:",
     "@types/lodash-es": "catalog:",
     "drizzle-kit": "catalog:",
     "postgres": "catalog:"
