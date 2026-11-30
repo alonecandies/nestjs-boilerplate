@@ -468,6 +468,85 @@ describe('R5VerificationCheck (reconciliation R5: the trusted state and verified
     expect(verified).not.toContain(a.entryId);
   });
 
+  it('after two re-anchors, a ref that only the later one names is verified, reported while lost and held once healed', async () => {
+    const a = await post(1);
+    await reconcile();
+    expect(trusted()?.txId).toBe(1n);
+
+    /** Re-anchors to `restored` (its current state) and swaps R5 onto it, recording what it verifies. */
+    const reanchorOnto = async (restored: InMemoryLedger, id: string, lostFrom: Date) => {
+      const from = trusted() ?? expect.fail('no state');
+      const to = await restored.currentState();
+      await expect(
+        asSystem(() =>
+          store.system.reanchorTrustedState({
+            id,
+            database: DB,
+            from,
+            to,
+            lostFrom,
+            operator: 'ops',
+            reason: 'immudb restored from a backup',
+          }),
+        ),
+      ).resolves.toBe(true);
+      check = new R5VerificationCheck(restored, store.system, LedgerMetrics);
+      const verifyEntry = restored.verifyEntry.bind(restored);
+      vi.spyOn(restored, 'verifyEntry').mockImplementation(async (entryId, hash, state) => {
+        verified.push(entryId);
+        return verifyEntry(entryId, hash, state);
+      });
+    };
+
+    // First restore (re-anchored at NOW+1h, lost from NOW+30min): A and one entry, state tx 2.
+    const first = new InMemoryLedger();
+    await first.post(draft(1));
+    await first.post(draft(9));
+    vi.setSystemTime(new Date(NOW.getTime() + HOUR));
+    await reanchorOnto(
+      first,
+      '0192f0c1-0000-7000-8000-00000000ae01',
+      new Date(NOW.getTime() + 30 * 60_000),
+    );
+
+    // X is posted after the first re-anchor, at tx 2 of the ledger the test posts through, and its
+    // ref is recorded: the first re-anchor cannot name it (it was recorded after that re-anchor).
+    const x = await post(2, { postedAt: new Date(NOW.getTime() + 90 * 60_000) });
+    expect(x.immudbTxId).toBe(2n);
+
+    // Second restore (re-anchored at NOW+3h, lost from NOW+2h, after X was posted): A only, state
+    // tx 1. X's tx id is above it and X was posted before the re-anchor, so only this one names X.
+    const second = new InMemoryLedger();
+    await second.post(draft(1));
+    vi.setSystemTime(new Date(NOW.getTime() + 3 * HOUR));
+    await reanchorOnto(
+      second,
+      '0192f0c1-0000-7000-8000-00000000ae02',
+      new Date(NOW.getTime() + 2 * HOUR),
+    );
+    expect(trusted()?.txId).toBe(1n);
+    verified = [];
+
+    vi.setSystemTime(new Date(NOW.getTime() + 4 * HOUR));
+    await expect(reconcile()).resolves.toEqual({
+      found: { verification_failed: 1 },
+      appended: { verification_failed: 1 },
+    });
+    expect(verified).toEqual([x.entryId]);
+    expect(store.discrepancies).toEqual([
+      expect.objectContaining({ sourceKey: `ledger_entries:${x.entryId}` }),
+    ]);
+
+    // Healed: the posting path posts it again; the next run verifies it again and it holds.
+    await second.post(draft(2));
+    verified = [];
+    vi.setSystemTime(new Date(NOW.getTime() + 5 * HOUR));
+    await expect(reconcile()).resolves.toEqual({ found: {}, appended: {} });
+    expect(verified).toEqual([x.entryId]);
+    expect(verified).not.toContain(a.entryId);
+    expect(lastRun()?.status).toBe('succeeded');
+  });
+
   it('a trusted state ahead of the store fails the same way', async () => {
     await post(1);
     const ahead = {

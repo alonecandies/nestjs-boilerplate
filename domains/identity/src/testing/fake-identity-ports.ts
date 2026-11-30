@@ -58,6 +58,8 @@ export class FakeIdentityState {
     userId: string;
     roles: TenantRole[];
     lastActiveAt: number;
+    /** `memberships.created_at`: the member's join date. */
+    joinedAt: Date;
   }[] = [];
   /** Refresh-token session id → its user and tenant. */
   readonly sessions = new Map<string, { userId: string; tenantId: string }>();
@@ -95,6 +97,7 @@ export class FakeIdentityState {
       userId,
       roles: normalizeTenantRoles(roles),
       lastActiveAt: 0,
+      joinedAt: new Date(),
     });
   }
 
@@ -148,6 +151,7 @@ export class FakeAuthPort extends AuthPort {
       userId: user.id,
       roles: ['owner'],
       lastActiveAt: Date.now(),
+      joinedAt: now,
     });
     return this.issue(user, tenantId);
   }

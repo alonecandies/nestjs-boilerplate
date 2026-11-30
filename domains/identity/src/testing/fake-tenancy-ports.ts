@@ -25,6 +25,7 @@ import {
   satisfiesTenantRole,
   type TenantRole,
 } from '@platform/common';
+import { decodeIdCursor, keysetPageBy } from '@platform/database';
 import {
   IDENTITY_RBAC,
   IdentityPermission,
@@ -126,6 +127,7 @@ export class FakeTenancyState {
       email: entry.user.email,
       displayName: entry.user.displayName,
       roles: [...membership.roles],
+      joinedAt: membership.joinedAt,
     };
   }
 }
@@ -173,24 +175,28 @@ export class FakeMembersPort extends MembersPort {
    * principal is a 401 `PRINCIPAL_MISSING`; a principal acting in another tenant, or of this tenant
    * without a membership, is a 403 `TENANT_ACCESS_DENIED`. Co-members' emails and roles only for a
    * caller whose membership (a staff switch-in: its token) grants `users:read`; the caller's own
-   * row stays complete.
+   * row stays complete. Every row carries `joinedAt`. One keyset page, user id descending: `limit`
+   * 0 is the default size, `cursor` resumes after a previous page's `nextCursor` (absent on the
+   * last page), a malformed cursor is a 422 `INVALID_CURSOR`.
    */
-  async listMembers({ tenantId }: ListMembersRequest): Promise<MemberPage> {
+  async listMembers({ tenantId, limit, cursor }: ListMembersRequest): Promise<MemberPage> {
     const viewer = requirePrincipal();
     if (viewer.tenantId !== tenantId) throw new TenantAccessDeniedException();
     const directory = IDENTITY_REGISTRY.resolve(
       this.state.actorRoles(tenantId, viewer.userId),
     ).includes(IdentityPermission.UsersRead);
+    const after = cursor === undefined || cursor === '' ? undefined : decodeIdCursor(cursor).id;
     const ids = this.state.identity.memberships
-      .filter((m) => m.tenantId === tenantId)
-      .map((m) => m.userId);
+      .filter((m) => m.tenantId === tenantId && (after === undefined || m.userId < after))
+      .map((m) => m.userId)
+      .sort()
+      .reverse();
+    const page = keysetPageBy(ids, limit, (userId) => ({ id: userId }));
     return {
-      items: ids
-        .sort()
-        .reverse()
-        .map((userId) =>
-          memberForViewer(this.state.member(tenantId, userId), viewer.userId, directory),
-        ),
+      items: page.items.map((userId) =>
+        memberForViewer(this.state.member(tenantId, userId), viewer.userId, directory),
+      ),
+      ...(page.nextCursor === null ? {} : { nextCursor: page.nextCursor }),
     };
   }
 

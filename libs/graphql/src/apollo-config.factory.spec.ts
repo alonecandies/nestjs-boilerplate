@@ -248,6 +248,29 @@ describe('createApolloDriverConfig', () => {
       expect(logError).toHaveBeenCalledTimes(1); // one reader, one throttle window
     });
 
+    it('fails closed on a raw switch function that throws, as the shared reader does', async () => {
+      const logError = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      onTestFinished(() => {
+        logError.mockRestore();
+      });
+      const { ws, wsAuth, run } = maintenanceConfig(() => {
+        throw new Error('flag store down');
+      });
+      const close = vi.fn();
+      const live = { ...ctx, extra: { ...ctx.extra, socket: { close } } };
+
+      expect(await ws.onConnect(ctx)).toBe(false);
+      const errors = (await ws.onSubscribe(ctx, '1', subscribe)) as GraphQLError[];
+      expect(ws.onNext(live, '1', subscribe, {}, { data: { tick: 1 } })).toBeUndefined();
+
+      expect(wsAuth.onConnect).not.toHaveBeenCalled();
+      expect(errors[0]?.extensions).toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
+      expect(run).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledExactlyOnceWith(4403, 'Forbidden');
+      expect(logError).toHaveBeenCalledTimes(1); // one factory, one throttle window
+      expect(logError.mock.calls[0]?.[0]).toContain('flag store down');
+    });
+
     describe('an event of a subscription opened before maintenance began (onNext)', () => {
       const withSocket = () => {
         const close = vi.fn();
