@@ -62,8 +62,9 @@ export interface ApolloConfigDeps {
  *   maintenance mode on, `onConnect` closes the connection (4403) and `onSubscribe` answers a
  *   `SERVICE_UNAVAILABLE` error, like the 503 REST clients get; a subscription opened before
  *   maintenance began is closed (4403, as a refused `onConnect`) at its next event, which is not
- *   delivered. An idle connection stays open until its next event or operation, until its token
- *   expires or is revoked (4401), or until the client closes it. A switch function that throws
+ *   delivered. An idle connection stays open (a new operation is answered `SERVICE_UNAVAILABLE`)
+ *   until its next event, until its token expires or is revoked (4401), or until the client closes
+ *   it. A switch function that throws
  *   reads on (the same 4403 and error, logged), never a 4500 close.
  * - **Context**: a fresh set of DataLoaders per operation; over graphql-ws also the connection's
  *   `connectionSignal`, aborted when its socket closes.
