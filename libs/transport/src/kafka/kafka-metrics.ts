@@ -4,6 +4,7 @@ import { getOrCreateCounter, getOrCreateGauge } from '@platform/observability';
 export const KAFKA_CONSUMER_MESSAGES_TOTAL = 'kafka_consumer_messages_total';
 export const KAFKA_CONSUMER_RETRIES_TOTAL = 'kafka_consumer_retries_total';
 export const KAFKA_CONSUMER_LAG = 'kafka_consumer_lag';
+export const KAFKA_CONSUMER_ABANDONED_ATTEMPTS = 'kafka_consumer_abandoned_attempts';
 
 /** `success`: handled; `dead_letter`: sent to `<topic>.dlq`; `redelivery`: left to kafkajs. */
 export type KafkaMessageOutcome = 'success' | 'dead_letter' | 'redelivery';
@@ -38,6 +39,13 @@ const lag = () =>
     labelNames: ['group', 'topic', 'partition'],
   });
 
+const abandonedAttempts = () =>
+  getOrCreateGauge({
+    name: KAFKA_CONSUMER_ABANDONED_ATTEMPTS,
+    help: 'Kafka handler attempts abandoned by the KafkaRetryInterceptor message budget and still running, by topic',
+    labelNames: ['topic'],
+  });
+
 export function recordKafkaOutcome(topic: string, outcome: KafkaMessageOutcome): void {
   messages().inc({ topic, outcome });
 }
@@ -49,10 +57,25 @@ export function recordKafkaOutcome(topic: string, outcome: KafkaMessageOutcome):
  */
 export function initKafkaTopicMetrics(topic: string): void {
   for (const outcome of KAFKA_MESSAGE_OUTCOMES) messages().inc({ topic, outcome }, 0);
+  // inc(0), not set(0): a second call must not zero attempts that are still running.
+  abandonedAttempts().inc({ topic }, 0);
 }
 
 export function recordKafkaRetry(topic: string): void {
   retries().inc({ topic });
+}
+
+/**
+ * `kafka_consumer_abandoned_attempts{topic}`: up when the message budget abandons a running attempt,
+ * down when that attempt settles. A count that climbs shows attempts piling up behind a hung
+ * dependency.
+ */
+export function recordKafkaAttemptAbandoned(topic: string): void {
+  abandonedAttempts().inc({ topic });
+}
+
+export function recordKafkaAbandonedAttemptSettled(topic: string): void {
+  abandonedAttempts().dec({ topic });
 }
 
 /** Feeds `kafka_consumer_lag` from kafkajs' `END_BATCH_PROCESS` instrumentation event. */

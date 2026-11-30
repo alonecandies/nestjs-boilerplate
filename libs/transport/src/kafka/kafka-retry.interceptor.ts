@@ -13,11 +13,15 @@ import {
   OperationTimeoutException,
 } from '@platform/common';
 import { noop } from 'lodash-es';
-import { Observable, retry, throwError, timer } from 'rxjs';
+import { defer, Observable, retry, tap, throwError, timer } from 'rxjs';
 import { z } from 'zod';
 import { errorTypeOf } from './dead-letter.js';
 import { KAFKA_HEARTBEAT_INTERVAL_MS } from './kafka.options.js';
-import { recordKafkaRetry } from './kafka-metrics.js';
+import {
+  recordKafkaAbandonedAttemptSettled,
+  recordKafkaAttemptAbandoned,
+  recordKafkaRetry,
+} from './kafka-metrics.js';
 import { toKafkaRedelivery } from './kafka-redelivery.js';
 
 /**
@@ -104,7 +108,8 @@ export function isRetriableKafkaHandlerError(error: unknown): boolean {
  * - **Budget.** Every attempt and every delay share one deadline, `budgetMs` (40 s). When it ends
  *   the wait is abandoned with an `OperationTimeoutException` naming the budget and no further
  *   attempt starts; `onBudgetExceeded: 'redeliver'` throws `KafkaRetriableException` instead. The
- *   abandoned attempt may still finish next to the redelivery: handlers are idempotent.
+ *   abandoned attempt may still finish next to the redelivery: handlers are idempotent. Until it
+ *   settles it counts in `kafka_consumer_abandoned_attempts{topic}`.
  * - **Heartbeat.** `KafkaContext.getHeartbeat()` is called at the start and then every
  *   `KAFKA_HEARTBEAT_INTERVAL_MS` (3 s) until the work ends. A rejection changes no outcome (logged
  *   at debug); after a rebalance-type rejection the heartbeats stop, and kafkajs rejoins after the
@@ -128,46 +133,71 @@ export class KafkaRetryInterceptor implements NestInterceptor {
     const kafka = context.switchToRpc().getContext<unknown>();
     if (!(kafka instanceof KafkaContext)) return next.handle();
 
-    const source = `${kafka.getTopic()}[${kafka.getPartition()}]@${kafka.getMessage().offset}`;
+    const topic = kafka.getTopic();
+    const source = `${topic}[${kafka.getPartition()}]@${kafka.getMessage().offset}`;
     const retries = Math.max(0, Math.floor(this.options.attempts) - 1);
-    let lastError: unknown;
-    const work =
-      retries === 0
-        ? next.handle()
-        : next.handle().pipe(
-            retry({
-              count: retries,
-              delay: (error: unknown, retryCount: number) => {
-                if (!isRetriableKafkaHandlerError(error)) return throwError(() => error);
-                lastError = error;
-                const delayMs = computeBackoffDelay(retryCount, this.options);
-                this.logger.warn(
-                  `Retrying ${source} in ${delayMs} ms (attempt ${retryCount + 1}/${retries + 1}) after ${errorTypeOf(error)}: ${messageOf(error)}`,
-                );
-                recordKafkaRetry(kafka.getTopic());
-                return timer(delayMs);
-              },
-            }),
-          );
 
     return new Observable<unknown>((subscriber) => {
+      let lastError: unknown;
+      // Whether an attempt is running, and whether the budget abandoned it (kept per subscription).
+      let running = false;
+      let abandoned = false;
+      let counted = false;
+      const settled = (): void => {
+        running = false;
+        if (!counted) return;
+        counted = false;
+        recordKafkaAbandonedAttemptSettled(topic);
+      };
+      const attempt = defer(() => {
+        running = true;
+        return next.handle();
+      }).pipe(tap({ error: settled, complete: settled }));
+      const work =
+        retries === 0
+          ? attempt
+          : attempt.pipe(
+              retry({
+                count: retries,
+                delay: (error: unknown, retryCount: number) => {
+                  // An abandoned attempt that fails starts no further attempt.
+                  if (abandoned || !isRetriableKafkaHandlerError(error)) {
+                    return throwError(() => error);
+                  }
+                  lastError = error;
+                  const delayMs = computeBackoffDelay(retryCount, this.options);
+                  this.logger.warn(
+                    `Retrying ${source} in ${delayMs} ms (attempt ${retryCount + 1}/${retries + 1}) after ${errorTypeOf(error)}: ${messageOf(error)}`,
+                  );
+                  recordKafkaRetry(topic);
+                  return timer(delayMs);
+                },
+              }),
+            );
+
       const stopHeartbeat = this.startHeartbeat(kafka, source);
-      const budget = setTimeout(
-        () => subscriber.error(this.budgetExceeded(source, lastError)),
-        this.options.budgetMs,
-      );
+      const budget = setTimeout(() => {
+        // Before subscriber.error(): the teardown below runs inside it.
+        if (running) {
+          abandoned = true;
+          counted = true;
+          recordKafkaAttemptAbandoned(topic);
+        }
+        subscriber.error(this.budgetExceeded(source, lastError));
+      }, this.options.budgetMs);
       budget.unref();
       const subscription = work.subscribe({
         next: (value) => subscriber.next(value),
         error: (error: unknown) => subscriber.error(error),
         complete: () => subscriber.complete(),
       });
-      // Runs on completion, on error (the budget's too) and on unsubscribe: unsubscribing the
-      // retry chain cancels a pending delay, so no attempt starts after the budget.
+      // Runs on completion, on error (the budget's too) and on unsubscribe. Unsubscribing the retry
+      // chain cancels a pending delay, so no attempt starts after the budget. An abandoned attempt
+      // stays subscribed (its outcome goes nowhere) only so that its settling lowers the gauge.
       return () => {
         clearTimeout(budget);
         stopHeartbeat();
-        subscription.unsubscribe();
+        if (!abandoned) subscription.unsubscribe();
       };
     });
   }
