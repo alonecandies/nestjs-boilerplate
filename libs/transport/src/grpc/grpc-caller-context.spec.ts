@@ -333,6 +333,27 @@ describe('callerContextFromCls: one signature per principal, not per call', () =
     expect(sign).toHaveBeenCalledTimes(2);
   });
 
+  it('the reuse age is measured from the iat floored to the second, not from the sign instant', () => {
+    const principal = marked();
+    // Signed 999 ms into a second: its iat names the second's start, so that is where the age begins.
+    vi.setSystemTime(clock + 999);
+    const first = assertionFor(principal);
+    expect(sign).toHaveBeenCalledTimes(1);
+    // 5 s after the iat (4001 ms after signing): the last instant the window still reuses it.
+    vi.setSystemTime(clock + 5_000);
+    expect(assertionFor(principal)).toEqual(first);
+    expect(sign).toHaveBeenCalledTimes(1);
+    // 5001 ms after the iat but only 4002 ms after signing: an age from the sign instant would reuse.
+    vi.setSystemTime(clock + 5_001);
+    const later = assertionFor(principal);
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(later).not.toEqual(first);
+    // The new one begins at its own floored second: reused until 5 s after that iat.
+    vi.setSystemTime(clock + 10_000);
+    expect(assertionFor(principal)).toEqual(later);
+    expect(sign).toHaveBeenCalledTimes(2);
+  });
+
   it('a clock that steps back signs again instead of reusing an assertion from the future', () => {
     const principal = marked();
     vi.setSystemTime(clock + 3_000);
