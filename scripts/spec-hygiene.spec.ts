@@ -89,21 +89,24 @@ const ELAPSED_UPPER_BOUND =
 const FIXED_SLEEP =
   /new Promise(?:<[^>]*>)?\(\s*\(?\s*(\w+)\b[^;{}]*?=>\s*\{?\s*setTimeout\(\s*(?:\1|\(\)\s*=>\s*\{?\s*\1\(\s*\)\s*;?\s*\}?)\s*,/;
 
-/** `setTimeout` imported from `node:timers/promises` (named or through a namespace): a sleep. */
+/**
+ * `setTimeout` imported from `node:timers/promises` (named or through a namespace, with or without a
+ * default import before it): a sleep.
+ */
 const TIMERS_PROMISES_SLEEP =
-  /\bimport\s*(?:\{[^}]*\bsetTimeout\b[^}]*\}|\*\s*as\s+\w+)\s*from\s*['"](?:node:)?timers\/promises['"]/;
+  /\bimport\s*(?:\w+\s*,\s*)?(?:\{[^}]*\bsetTimeout\b[^}]*\}|\*\s*as\s+\w+)\s*from\s*['"](?:node:)?timers\/promises['"]/;
 
 /** A default import of `node:timers/promises` whose `setTimeout` is then called: a sleep. */
 const TIMERS_PROMISES_DEFAULT_SLEEP =
   /\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.setTimeout\(/;
 
 /**
- * `scheduler.wait` from `node:timers/promises`: a named import of `scheduler` (renamed or not, like
- * the `setTimeout` rule above), or a default import whose `scheduler.wait` is then called. A namespace
- * import is already caught by TIMERS_PROMISES_SLEEP.
+ * `scheduler.wait` from `node:timers/promises`: a named import of `scheduler` (renamed or not, with
+ * or without a default import before it, like the `setTimeout` rule above), or a default import whose
+ * `scheduler.wait` is then called. A namespace import is already caught by TIMERS_PROMISES_SLEEP.
  */
 const TIMERS_PROMISES_SCHEDULER_WAIT =
-  /\bimport\s*\{[^}]*\bscheduler\b[^}]*\}\s*from\s*['"](?:node:)?timers\/promises['"]|\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.scheduler\.wait\(/;
+  /\bimport\s*(?:\w+\s*,\s*)?\{[^}]*\bscheduler\b[^}]*\}\s*from\s*['"](?:node:)?timers\/promises['"]|\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.scheduler\.wait\(/;
 
 /**
  * The repository's own helper, `sleep` from `@platform/common` (also renamed on import), or any
@@ -174,11 +177,28 @@ describe('spec hygiene (TEST-1)', () => {
         "import { scheduler as s } from 'node:timers/promises';\nawait s.wait(300);",
       schedulerWaitDefault:
         "import timers from 'node:timers/promises';\nawait timers.scheduler.wait(300);",
+      setTimeoutDefaultAndNamed:
+        "import timers, { setTimeout as delay } from 'node:timers/promises';\nawait delay(300);",
+      setTimeoutViaDefaultWithNamed:
+        "import timers, { setImmediate } from 'node:timers/promises';\nawait timers.setTimeout(300);",
+      defaultAndNamespace:
+        "import timers, * as ns from 'node:timers/promises';\nawait ns.setTimeout(300);",
+      schedulerDefaultAndNamed:
+        "import timers, { scheduler } from 'node:timers/promises';\nawait scheduler.wait(300);",
+      schedulerDefaultAndNamedAliased:
+        "import timers, { scheduler as s } from 'node:timers/promises';\nawait s.wait(300);",
+      schedulerViaDefaultWithNamed:
+        "import timers, { setImmediate } from 'node:timers/promises';\nawait timers.scheduler.wait(300);",
     };
     const missed = Object.entries(planted).filter(([, text]) => !sleepsFixed(text));
     expect(missed.map(([form]) => form)).toEqual([]);
     expect(sleepsFixed('await waitUntil(() => seen.length > 0);')).toBe(false);
     expect(sleepsFixed("import { setImmediate } from 'node:timers/promises';")).toBe(false);
+    expect(
+      sleepsFixed(
+        "import timers, { setImmediate } from 'node:timers/promises';\nawait setImmediate();",
+      ),
+    ).toBe(false);
     expect(
       sleepsFixed("import timers from 'node:timers/promises';\nawait timers.scheduler.yield();"),
     ).toBe(false);
