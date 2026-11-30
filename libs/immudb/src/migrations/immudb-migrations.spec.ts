@@ -1,9 +1,19 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { immudbConfig } from '@platform/config';
-import { describe, expect, it } from 'vitest';
-import { loadImmudbMigrations, runImmudbMigrations, splitImmudbSql } from './immudb-migrations.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ImmudbSession } from '../client/immudb-session.js';
+import { ImmudbError } from '../errors/immudb.error.js';
+import { type ImmuServiceClient, TxMode } from '../generated/immudb/schema/schema.pb.js';
+import type { ImmudbRow } from '../immudb.types.js';
+import {
+  IMMUDB_RECORD_ATTEMPTS,
+  loadImmudbMigrations,
+  runImmudbMigrations,
+  splitImmudbSql,
+} from './immudb-migrations.js';
 
 function dirWith(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'immudb-mig-'));
@@ -68,5 +78,136 @@ describe('immudb migrations', () => {
     await expect(runImmudbMigrations(immudbConfig.parse({}), [])).rejects.toThrow(
       /IMMUDB_ADMIN_PASSWORD/,
     );
+  });
+});
+
+/**
+ * A session whose journal reads and commits follow a script: `journal[i]` is what the i-th
+ * `SELECT ... WHERE id = @id` sees (the last entry repeats), `commits[i]` is the i-th commit's
+ * error (`undefined` commits).
+ */
+function scriptedSession(script: { journal: ImmudbRow[][]; commits: (Error | undefined)[] }) {
+  let reads = 0;
+  let commits = 0;
+  const session = {
+    createDatabase: vi.fn(async () => undefined),
+    createUser: vi.fn(async () => undefined),
+    grantReadWrite: vi.fn(async () => undefined),
+    revokeSqlPrivileges: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+    exec: vi.fn(async () => undefined),
+    newTx: vi.fn(async (mode: TxMode) => `tx-${mode}`),
+    rollback: vi.fn(async () => undefined),
+    txQuery: vi.fn(async (_tx: string, sql: string) => {
+      if (!sql.includes('WHERE id = @id')) return [];
+      const rows = script.journal[Math.min(reads, script.journal.length - 1)] ?? [];
+      reads++;
+      return rows;
+    }),
+    txExec: vi.fn(async () => undefined),
+    commit: vi.fn(async () => {
+      const error = script.commits[commits];
+      commits++;
+      if (error !== undefined) throw error;
+      return {};
+    }),
+  };
+  vi.spyOn(ImmudbSession, 'open').mockResolvedValue(session as unknown as ImmudbSession);
+  return session;
+}
+
+describe('recording a migration while other runners record it too', () => {
+  const cfg = immudbConfig.parse({ IMMUDB_ADMIN_PASSWORD: 'immudb' });
+  const sql = 'CREATE TABLE IF NOT EXISTS kv (id VARCHAR[8], PRIMARY KEY id);\n';
+  const sources = [{ name: 'src', dir: dirWith({ '001_kv.sql': sql }) }];
+  const id = 'src/001_kv.sql';
+  const checksum = createHash('sha256').update(sql).digest('hex');
+  const conflict = () => new ImmudbError('read-conflict', 'tx read conflict');
+  const options = { grpc: {} as ImmuServiceClient, logger: { log: () => undefined } };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Runs to the end, firing each backoff timer as soon as it is set; the run's result or error. */
+  async function run(): Promise<PromiseSettledResult<unknown>> {
+    let done = false;
+    const running = runImmudbMigrations(cfg, sources, options);
+    const settled = Promise.allSettled([running]).finally(() => {
+      done = true;
+    });
+    // Each step yields to the event loop (the migration files are read from disk first).
+    while (!done) await vi.advanceTimersToNextTimerAsync();
+    const [result] = await settled;
+    if (result === undefined) throw new Error('no result');
+    return result;
+  }
+
+  it('skips once the winner row shows up after a read-conflict, even if the first re-read misses it', async () => {
+    const session = scriptedSession({
+      journal: [[], [], [{ id, checksum }]],
+      commits: [conflict(), conflict()],
+    });
+    await expect(run()).resolves.toEqual({
+      status: 'fulfilled',
+      value: { applied: [], skipped: [id] },
+    });
+    expect(session.commit).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies when a retried insert lands (the conflict came from another write)', async () => {
+    const session = scriptedSession({ journal: [[]], commits: [conflict(), undefined] });
+    await expect(run()).resolves.toEqual({
+      status: 'fulfilled',
+      value: { applied: [id], skipped: [] },
+    });
+    expect(session.commit).toHaveBeenCalledTimes(2);
+  });
+
+  it('goes back to the visible row after a duplicate-key', async () => {
+    const session = scriptedSession({ journal: [[], [{ id, checksum }]], commits: [] });
+    session.txExec.mockRejectedValueOnce(new ImmudbError('duplicate-key', 'key already exists'));
+    await expect(run()).resolves.toEqual({
+      status: 'fulfilled',
+      value: { applied: [], skipped: [id] },
+    });
+    // The failed transaction is closed before the next one opens on the same session.
+    expect(session.rollback).toHaveBeenCalledWith(`tx-${TxMode.ReadWrite}`);
+  });
+
+  it('rethrows the first error once the retry budget is spent', async () => {
+    const first = conflict();
+    const session = scriptedSession({
+      journal: [[]],
+      commits: [first, ...Array.from({ length: 20 }, conflict)],
+    });
+    const result = await run();
+    expect(result).toEqual({ status: 'rejected', reason: first });
+    expect(session.commit).toHaveBeenCalledTimes(IMMUDB_RECORD_ATTEMPTS);
+  });
+
+  it('never retries a changed file', async () => {
+    const session = scriptedSession({
+      journal: [[], [{ id, checksum: 'f'.repeat(64) }]],
+      commits: [conflict()],
+    });
+    const result = await run();
+    expect(result).toMatchObject({
+      status: 'rejected',
+      reason: { message: expect.stringMatching(/changed after it was applied/) },
+    });
+    expect(session.commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry an error other than a conflict', async () => {
+    const denied = new ImmudbError('access-denied', 'access denied');
+    const session = scriptedSession({ journal: [[]], commits: [denied] });
+    await expect(run()).resolves.toEqual({ status: 'rejected', reason: denied });
+    expect(session.commit).toHaveBeenCalledTimes(1);
   });
 });

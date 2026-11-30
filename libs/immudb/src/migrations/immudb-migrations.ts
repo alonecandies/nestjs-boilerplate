@@ -158,8 +158,13 @@ function assertUnchanged(file: ImmudbMigrationFile, checksum: string): void {
   }
 }
 
-/** Records `file` as applied; `false` when another runner recorded it first. */
-async function record(
+/** Transactions `record()` opens for one file before it rethrows the first conflict. */
+export const IMMUDB_RECORD_ATTEMPTS = 6;
+/** Wait before the n-th retry: 20 ms, doubling, capped at 320 ms (620 ms over five waits). */
+const recordBackoffMs = (retry: number): number => Math.min(20 * 2 ** (retry - 1), 320);
+
+/** One read-write transaction: `false` when the row is there, `true` when this insert commits. */
+async function recordOnce(
   session: ImmudbSession,
   file: ImmudbMigrationFile,
   at: Date,
@@ -186,13 +191,35 @@ async function record(
     await mapped(session.commit(tx));
     return true;
   } catch (error) {
-    const kind = toImmudbError(error)?.kind;
-    if (kind !== 'duplicate-key' && kind !== 'read-conflict') throw error;
-    // A concurrent runner recorded it first (the server already ended this tx).
-    const checksum = (await recorded(session)).get(file.id);
-    if (checksum === undefined) throw error;
-    assertUnchanged(file, checksum);
-    return false;
+    // A failed commit has ended the tx; a failed statement leaves it open on the session.
+    await session.rollback(tx).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Records `file` as applied; `false` when another runner recorded it first. A concurrent runner
+ * surfaces as a `read-conflict` or `duplicate-key` on this commit, but the conflict is not always
+ * on this file's row: any write a concurrent runner commits to the catalog this transaction read
+ * also conflicts (immudb 1.11.2 tracks those reads). So each retry opens a new transaction, which
+ * sees every write committed before it: the row is there (skip), or the insert commits (applied).
+ */
+async function record(
+  session: ImmudbSession,
+  file: ImmudbMigrationFile,
+  at: Date,
+): Promise<boolean> {
+  let first: unknown;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await recordOnce(session, file, at);
+    } catch (error) {
+      const kind = toImmudbError(error)?.kind;
+      if (kind !== 'duplicate-key' && kind !== 'read-conflict') throw error;
+      first ??= error;
+      if (attempt >= IMMUDB_RECORD_ATTEMPTS) throw first;
+      await new Promise<void>((done) => setTimeout(done, recordBackoffMs(attempt)));
+    }
   }
 }
 
