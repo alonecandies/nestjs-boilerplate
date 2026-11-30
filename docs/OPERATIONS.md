@@ -111,15 +111,16 @@ a restore needs a step after the data comes back (the re-anchor below).
 - A hot backup on a cadence shorter than that loss, with the server running (probed, see "The restore probe"):
 
   ```bash
-  immuadmin hot-backup <database> -o <file>                  # first file: "Backing up transactions from 1 to <n>"
-  immuadmin hot-backup <database> -o <file> --start-tx <n>   # later: start AT the last transaction already saved
+  immuadmin hot-backup <database> -o <file>                        # first: "Backing up transactions from 1 to <n>"
+  immuadmin hot-backup <database> -o <later file> --start-tx <n>   # later: a new file, AT the last saved tx
   ```
 
   `--start-tx` starts the file at a transaction id (inclusive), so a later backup need not copy the whole history
   again. Start it at the last transaction of the previous file, not the one after: the overlap is what lets
   `hot-restore --append` check that the file continues the restored history (it compares that transaction's
   checksum). A file that starts one later is refused on append ("not possible to validate last transaction in DB -
-  use --force to override"); `--force` skips the check and was not probed.
+  use --force to override"); `--force` skips the check and was not probed. Write each backup to a new file:
+  `hot-backup` refuses an existing one ("file already exists, use --append option to append new data to file").
   Keep the files off the immudb host. The loss window is the time since the last file.
 
 - Or synchronous replication: run a replica and start the primary with `--replication-sync-enabled` and
@@ -143,18 +144,41 @@ docker run --rm -i -u 0 --network <server network> -v <volume>:/work \
 
 (`-u 0` because the image's user cannot write to a fresh volume.)
 
+Against a server with TLS, mount the CA bundle that signed the server certificate and add `-m --servername <name
+in the server certificate> --clientcas <CA bundle>` to every command (`-m` is immuadmin's only TLS switch; without
+it the command dials plaintext and fails with "error reading server preface: EOF"):
+
+```bash
+printf '%s' "$ADMIN_PASSWORD" | docker run --rm -i -u 0 --network <server network> -v <volume>:/work \
+  -v <CA dir>:/certs:ro codenotary/immuadmin:1.11.2 -a <server> -m --servername <server name> \
+  --clientcas /certs/<CA bundle> --tokenfile /work/token login immudb
+```
+
+immuadmin then logs "failed to read credentials" (no client certificate) and goes on. A client pair
+(`--certificate <client cert> --pkey <client key>`) must be one the server can verify: a TLS server without
+`--clientcas` refused a pair it could not verify ("tls: unknown certificate authority"), and a server started with
+`--mtls --clientcas` accepted a pair its CA signed but also a login without one.
+
+Against a server still on immudb's default admin password, `login` prints "logged in" and saves the token, then
+asks for a new password on the drained stdin and exits 1 ("unable to change password"); later commands work with
+the saved token. Do not leave a restore server on it: the production migrate job refuses
+`IMMUDB_ADMIN_PASSWORD=immudb`.
+
 The private signing key (`--signingKey`) is not part of the data. Back it up with your secret store, and restore
 the server **with the same key**: the apps pin the public key ([SECURITY.md](SECURITY.md#immudb-state-signing-key)).
 
-**Restore.** Step 2 (hot restore and the migrate job) was probed; the re-anchor and the steps after it are UNTESTED
-end to end on a restored server.
+**Restore.** Step 2 (hot restore and the migrate job) was probed over plaintext; the re-anchor and the steps after
+it are UNTESTED end to end on a restored server.
 
 1. Stop billing-service (or the monolith), so no posting or reconcile run races the restore or the re-anchor. Keep it
    stopped until the re-anchor CLI (step 4) has exited 0 or 3 (the re-anchor committed) or refused `nothing-lost`:
    the CLI runs on its own.
-2. Start a fresh immudb with the same `--signingKey` and an empty data directory. Do **not** create the ledger
-   database: `hot-restore` creates it (as a replica while it writes, then switches it back). Check the files first;
-   `--verify-only` takes no database name and writes nothing:
+2. Start a fresh immudb with the same `--signingKey` and an empty data directory, and with the deployment's
+   production admin password (`IMMUDB_ADMIN_PASSWORD` or `--admin-password`, which the server reads on the first
+   start of an empty data directory; not immudb's default) and its TLS settings (`--certificate`, `--pkey`, and
+   `--mtls --clientcas` if the deployment verifies client certificates). Run `immuadmin` with the TLS flags above.
+   Do **not** create the ledger database: `hot-restore` creates it (as a replica while it writes, then switches it
+   back). Check the files first; `--verify-only` takes no database name and writes nothing:
 
    ```bash
    immuadmin hot-restore --verify-only -i <file>              # "Backup file contains transactions from 1 to <n>"
@@ -262,7 +286,11 @@ After the migrate job (applied none, skipped the file, state still tx 14), the a
 inserted one and was refused an UPDATE ("statement requires [UPDATE] privileges"); the proof from A's state still
 verified. Server C took the restore without the database created first, then a later file (`--start-tx 14`) with
 `--append --force-replica`, with the same results. Server D ran the migrate job before the restore, which then
-failed as step 2 says.
+failed as step 2 says. The servers ran over plaintext with immudb's default admin password, and the migrate step ran
+as `runImmudbMigrations` (the immudb half of `dist/migrate.js`, which runs the Postgres migrations first). The TLS
+flags, the default-password login and the refusal of an existing backup file were checked on 2026-11-30 against
+throwaway servers (server-only TLS, `--mtls --clientcas`, plaintext) with a throwaway CA: login, `database list`
+and `hot-backup`, not a restore.
 
 ## Restore order and loss windows
 
