@@ -97,8 +97,12 @@ export interface KafkaServerOptionsExtras {
  * - `postfixId: ''`: Nest otherwise appends `-server` to BOTH the client id and the group id, so two
  *   services configured with the same group would silently land in different groups (§9.11).
  * - `allowAutoTopicCreation: false`: topics (and their `.dlq`) are provisioned explicitly.
- * - `retry.retries: 8` covers broker hiccups. Handler errors never reach it, because consumers
- *   dead-letter them (`KafkaDeadLetterFilter`) instead of throwing (§5.5).
+ * - `retry.retries: 8` covers broker hiccups and the messages a consumer rethrows: the
+ *   `'redeliver'` budget exit, a `KafkaRetriableException`, and a dead-letter send that fails or
+ *   passes 5 s. Other handler errors are dead-lettered (`KafkaDeadLetterFilter`) instead of thrown
+ *   (§5.5), so they never reach it. The retrier wraps the whole fetch loop: it sleeps without
+ *   heartbeats (0.3 s doubling to 30 s), and its count builds up across rethrows until the consumer
+ *   rejoins or restarts (docs/PERFORMANCE.md, "Retry, then dead-letter").
  * - `partitionsConsumedConcurrently` parallelises across partitions and keeps per-partition order.
  * - `autoCommit` stays on: Nest 12 awaits the handler before kafkajs resolves the offset, so it is
  *   at-least-once. Handlers must be idempotent (dedupe on the envelope id).

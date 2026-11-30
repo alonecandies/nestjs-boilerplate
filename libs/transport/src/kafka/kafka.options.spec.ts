@@ -213,14 +213,25 @@ describe('the consumer controller scan', () => {
     ]);
   });
 
+  // One case per exclusion rule, each planted where no other rule applies, so removing any one
+  // rule fails its case.
   it.each([
-    'libs/x/test/a.consumer.ts',
-    'libs/x/src/testing/a.consumer.ts',
-    'libs/x/test/fixtures/a.consumer.ts',
-    'libs/x/src/a.consumer.spec.ts',
-    'libs/x/test/a.int-spec.ts',
-    'libs/x/test/a.e2e-spec.ts',
-  ])('does not count %s toward the floor', (path) => {
+    ['test directory', 'libs/x/test/a.consumer.ts'],
+    ['tests directory', 'libs/x/tests/a.consumer.ts'],
+    ['__tests__ directory', 'libs/x/src/__tests__/a.consumer.ts'],
+    ['testing directory', 'libs/x/src/testing/a.consumer.ts'],
+    ['fixtures directory', 'libs/x/src/fixtures/a.consumer.ts'],
+    ['e2e directory', 'libs/x/e2e/a.consumer.ts'],
+    ['.spec.ts suffix', 'libs/x/src/a.consumer.spec.ts'],
+    ['.int-spec.ts suffix', 'libs/x/src/a.int-spec.ts'],
+    ['.e2e-spec.ts suffix', 'libs/x/src/a.e2e-spec.ts'],
+    ['.test.ts suffix', 'libs/x/src/a.test.ts'],
+    ['non-.ts file', 'libs/x/src/a.consumer.js'],
+    ['node_modules directory', 'libs/x/node_modules/a.consumer.ts'],
+    ['dist directory', 'libs/x/dist/a.consumer.ts'],
+    ['coverage directory', 'libs/x/coverage/a.consumer.ts'],
+    ['generated directory', 'libs/x/src/generated/a.consumer.ts'],
+  ])('does not count a consumer excluded by the %s rule (%s) toward the floor', (_rule, path) => {
     expect(scanPlanted({ [path]: consumer('') })).toEqual([]);
   });
 

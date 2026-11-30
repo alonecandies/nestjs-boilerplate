@@ -1035,8 +1035,11 @@ flowchart LR
   backoff from 250 ms capped at 2 s, so about 0.25 s, 0.5 s and 1 s between attempts) only for infrastructure errors and 5xx-class `DomainException`s. 4xx-class errors and `ZodError`s go
   straight to the dead-letter topic. Every attempt and delay of one message shares one 40 s budget (`budgetMs`), and
   the consumer heartbeats every 3 s while it runs, because kafkajs heartbeats only between messages. With the 5 s
-  dead-letter send deadline, one message holds its consumer for at most 45 s, within the 60 s `rebalanceTimeout`
-  ([PERFORMANCE.md](PERFORMANCE.md#consumer)).
+  dead-letter send deadline, one `eachMessage` invocation holds its consumer for at most 45 s, within the 60 s
+  `rebalanceTimeout` ([PERFORMANCE.md](PERFORMANCE.md#consumer)). That bounds one invocation, not one message: a
+  message rethrown to kafkajs runs again in new invocations after kafkajs retrier sleeps that send no heartbeat, up
+  to 30 s each, so it can hold its partition and consumer for minutes
+  ([PERFORMANCE.md](PERFORMANCE.md#retry-then-dead-letter)).
 - **Dead letter.** `KafkaDeadLetterFilter`, applied by `@KafkaConsumerController()`, sends the failing record (same
   key, value and headers, plus the error headers) to `<topic>.dlq` and commits the offset. One poison message therefore
   never blocks its partition. If the dead-letter publish fails or is not acknowledged within 5 s, the offset is not
