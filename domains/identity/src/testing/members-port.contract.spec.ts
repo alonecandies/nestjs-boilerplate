@@ -1,6 +1,12 @@
 import type { MemberPage } from '@domain/identity-contracts';
 import { createTestRbacRegistry } from '@platform/auth/testing';
-import { createPrincipal, generateId, runWithPrincipal, type TenantRole } from '@platform/common';
+import {
+  createPrincipal,
+  DEFAULT_PAGE_LIMIT,
+  generateId,
+  runWithPrincipal,
+  type TenantRole,
+} from '@platform/common';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ListMembersHandler } from '../application/queries/list-members/list-members.handler.js';
 import { ListMembersQuery } from '../application/queries/list-members/list-members.query.js';
@@ -193,10 +199,19 @@ describe.each([
     for (const item of page.items) expect(item.joinedAt).toBeInstanceOf(Date);
   });
 
-  it('limit 0 is the default page: every member, no nextCursor', async () => {
+  it('limit 0 is the default page size, not an unbounded page: a nextCursor past it', async () => {
+    // One member more than the default page, so a page with no bound returns them all.
+    const extra = Array.from({ length: DEFAULT_PAGE_LIMIT - 1 }, () => generateId());
+    await harness.seed(
+      tenantId,
+      extra.map((userId) => ({ userId, roles: ['member'] })),
+    );
+    const all = [owner, member, ...extra].sort().reverse();
+    expect(all).toHaveLength(DEFAULT_PAGE_LIMIT + 1);
+
     const page = await as(owner, { roles: ['owner'] });
-    expect(page.items.map((m) => m.userId)).toEqual([owner, member].sort().reverse());
-    expect(page).not.toHaveProperty('nextCursor');
+    expect(page.items.map((m) => m.userId)).toEqual(all.slice(0, DEFAULT_PAGE_LIMIT));
+    expect(page.nextCursor).toEqual(expect.any(String));
   });
 
   it('limit bounds a page and nextCursor resumes after it, newest id first', async () => {
