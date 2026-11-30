@@ -8,6 +8,9 @@
 // The list also holds RYUK_IMAGE, the reaper testcontainers starts first in every fork: the value
 // of RYUK_CONTAINER_IMAGE when it is set and non-empty (as testcontainers reads it), else the default
 // read from the installed testcontainers, so the integration job runs this after `bun install`.
+// When TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX is set and non-empty, every image that names no registry
+// is printed as testcontainers pulls it (the prefix applied as its ImageName does, Ryuk included),
+// so the pre-pull fetches what the specs will ask for; with it unset the images print as written.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -28,6 +31,38 @@ const SOURCES = [
   ['libs/immudb/src/index.ts', ['IMMUDB_TEST_IMAGE']],
   ['libs/storage/test/emulators.ts', ['RUSTFS_IMAGE', 'FAKE_GCS_IMAGE']],
 ];
+
+/** The registry of an image reference: its first path segment, when that looks like a host. */
+function registryOf(reference) {
+  const parts = reference.split('/');
+  const [first = ''] = parts;
+  return parts.length > 1 && (first.includes('.') || first.includes(':') || first === 'localhost')
+    ? first
+    : undefined;
+}
+
+/**
+ * The reference as testcontainers (`ImageName.fromString(reference).string`) resolves it. Only the
+ * hub prefix changes it: when TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX is set and the reference names no
+ * registry, the prefix's registry (the whole prefix when it has none) and its path are put in front.
+ */
+function pulledAs(reference) {
+  const prefix = process.env.TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX;
+  if (!prefix || registryOf(reference) !== undefined) return reference;
+  const [imageAndTag = '', refDigest] = reference.split('@');
+  let image = imageAndTag;
+  let tag = 'latest';
+  if (imageAndTag.includes(':')) [image = '', tag = ''] = imageAndTag.split(':');
+  else if (refDigest) tag = refDigest;
+  const digest = !imageAndTag.includes(':') && refDigest ? undefined : refDigest;
+  const parsed = registryOf(prefix);
+  const registry = parsed ?? prefix;
+  let imagePrefix = parsed ? prefix.substring(prefix.indexOf('/') + 1) : '';
+  if (imagePrefix) imagePrefix = imagePrefix.replace(/\/?$/, '/');
+  const prefixed = `${imagePrefix}${image}`;
+  if (tag.startsWith('sha256:')) return `${registry}/${prefixed}@${tag}`;
+  return `${registry}/${prefixed}:${digest ? `${tag}@${digest}` : tag}`;
+}
 
 /** `const NAME = 'text'` or a template literal, with `${OTHER}` of the same file substituted. */
 function constants(text) {
@@ -54,7 +89,7 @@ for (const [file, names] of SOURCES) {
     if (image === undefined || image.includes('${')) {
       problems.push(`${file}: no plain string constant ${name}`);
     } else {
-      rows.push([name, image]);
+      rows.push([name, pulledAs(image)]);
     }
   }
 }
@@ -62,7 +97,7 @@ for (const [file, names] of SOURCES) {
 // testcontainers resolved as libs/testing (which starts the containers) resolves it.
 const ryukOverride = process.env.RYUK_CONTAINER_IMAGE;
 if (ryukOverride) {
-  rows.unshift(['RYUK_IMAGE', ryukOverride]);
+  rows.unshift(['RYUK_IMAGE', pulledAs(ryukOverride)]);
 } else {
   try {
     const require = createRequire(join(root, 'libs', 'testing', 'package.json'));
@@ -74,7 +109,7 @@ if (ryukOverride) {
     );
     const ryuk = /ImageName\.fromString\("([^"]+)"\)/.exec(readFileSync(reaper, 'utf8'))?.[1];
     if (ryuk === undefined) problems.push(`${reaper}: no default Ryuk image (RYUK_IMAGE)`);
-    else rows.unshift(['RYUK_IMAGE', ryuk]);
+    else rows.unshift(['RYUK_IMAGE', pulledAs(ryuk)]);
   } catch (error) {
     problems.push(
       `testcontainers: cannot read its Ryuk image (RYUK_IMAGE): ${error instanceof Error ? error.message : error}`,
