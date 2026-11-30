@@ -98,6 +98,14 @@ const TIMERS_PROMISES_DEFAULT_SLEEP =
   /\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.setTimeout\(/;
 
 /**
+ * `scheduler.wait` from `node:timers/promises`: a named import of `scheduler` (renamed or not, like
+ * the `setTimeout` rule above), or a default import whose `scheduler.wait` is then called. A namespace
+ * import is already caught by TIMERS_PROMISES_SLEEP.
+ */
+const TIMERS_PROMISES_SCHEDULER_WAIT =
+  /\bimport\s*\{[^}]*\bscheduler\b[^}]*\}\s*from\s*['"](?:node:)?timers\/promises['"]|\bimport\s+(\w+)\s*(?:,\s*\{[^}]*\}\s*)?from\s*['"](?:node:)?timers\/promises['"][\s\S]*?\b\1\.scheduler\.wait\(/;
+
+/**
  * The repository's own helper, `sleep` from `@platform/common` (also renamed on import), or any
  * `sleep(` call: the same test as the sleep-free sections below.
  */
@@ -125,6 +133,7 @@ const sleepsFixed = (text: string): boolean =>
   FIXED_SLEEP.test(text) ||
   TIMERS_PROMISES_SLEEP.test(text) ||
   TIMERS_PROMISES_DEFAULT_SLEEP.test(text) ||
+  TIMERS_PROMISES_SCHEDULER_WAIT.test(text) ||
   SLEEP_HELPER.test(text);
 
 /**
@@ -159,11 +168,20 @@ describe('spec hygiene (TEST-1)', () => {
       wrappedResolve: 'await new Promise((resolve) => setTimeout(() => resolve(), 300));',
       wrappedResolveBraced:
         'await new Promise<void>((resolve) => {\n  setTimeout(() => {\n    resolve();\n  }, 300);\n});',
+      schedulerWait:
+        "import { scheduler } from 'node:timers/promises';\nawait scheduler.wait(300);",
+      schedulerWaitAliased:
+        "import { scheduler as s } from 'node:timers/promises';\nawait s.wait(300);",
+      schedulerWaitDefault:
+        "import timers from 'node:timers/promises';\nawait timers.scheduler.wait(300);",
     };
     const missed = Object.entries(planted).filter(([, text]) => !sleepsFixed(text));
     expect(missed.map(([form]) => form)).toEqual([]);
     expect(sleepsFixed('await waitUntil(() => seen.length > 0);')).toBe(false);
     expect(sleepsFixed("import { setImmediate } from 'node:timers/promises';")).toBe(false);
+    expect(
+      sleepsFixed("import timers from 'node:timers/promises';\nawait timers.scheduler.yield();"),
+    ).toBe(false);
     expect(
       sleepsFixed("import timers from 'node:timers/promises';\nawait timers.setImmediate();"),
     ).toBe(false);
