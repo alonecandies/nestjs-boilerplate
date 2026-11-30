@@ -88,6 +88,7 @@ describe('Kafka consumer metrics', () => {
         `kafka_consumer_messages_total{topic="${topic}",outcome="${outcome}"} 0\n`,
       );
     }
+    expect(exportedAtRun).toContain(`kafka_consumer_abandoned_attempts{topic="${topic}"} 0\n`);
   });
 
   describe('through the real consumer pipeline', () => {

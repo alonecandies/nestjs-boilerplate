@@ -359,7 +359,7 @@ failed publish fails their event, which the consumer retries and then dead-lette
 | Setting                                                         | Default           | Why                                                                                                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `KAFKA_CONSUMER_CONCURRENCY` → `partitionsConsumedConcurrently` | 3                 | Parallel across partitions, ordered within one. Useful up to the number of partitions assigned to the process (6 per topic locally).                                                                                                                                                                                                                                                     |
-| `sessionTimeout` / `heartbeatInterval` / `rebalanceTimeout`     | 30 s / 3 s / 60 s | kafkajs heartbeats only between messages, so `KafkaRetryInterceptor` heartbeats every 3 s while a message's work runs, and bounds that work (every attempt and delay) to `budgetMs`, 40 s. With the 5 s dead-letter send deadline a message holds its consumer for at most 45 s, within the rebalance timeout; `kafka.options.spec.ts` checks every consumer controller.                 |
+| `sessionTimeout` / `heartbeatInterval` / `rebalanceTimeout`     | 30 s / 3 s / 60 s | kafkajs heartbeats only between messages, so `KafkaRetryInterceptor` heartbeats every 3 s while a message's work runs, and bounds that work (every attempt and delay) to `budgetMs`, 40 s. With the 5 s dead-letter send deadline one `eachMessage` call holds its consumer for at most 45 s, within the rebalance timeout; `kafka.options.spec.ts` checks every consumer controller.    |
 | `autoCommit` / `autoCommitInterval`                             | on / 5 s          | Nest 12 awaits the handler before kafkajs resolves the offset → at-least-once. Handlers dedupe on the envelope `id`. kafkajs commits the resolved offsets after a message once 5 s have passed since the last commit, not only at the end of a batch, so a healthy consumer's committed offset moves during a long batch (a flat one means a stalled consumer) and a crash replays less. |
 | `fromBeginning`                                                 | `false`           | A new group starts at the latest offset.                                                                                                                                                                                                                                                                                                                                                 |
 
@@ -399,6 +399,15 @@ the mail for only 14 days from its enqueue (see the dead-letter runbook in
 bun run build
 node --env-file=.env libs/transport/scripts/kafka-dlq-replay.mjs identity.user-registered.v1 --dry-run
 ```
+
+The 45 s bound covers one `eachMessage` invocation, not the life of a message. A message rethrown
+to kafkajs (the `'redeliver'` exit of `LedgerPostingConsumer`, a thrown `KafkaRetriableException`,
+or a dead-letter send past 5 s) goes through the kafkajs consumer retrier (`consumer.retry`: 8
+retries, backoff from 0.3 s roughly doubling up to 30 s). The retrier sleeps between retries
+without heartbeating, then runs the message again in a new invocation with its own 45 s bound;
+after the eighth retry fails, the consumer restarts and rejoins the group. The later sleeps come
+close to the 30 s session timeout, so the coordinator can evict the member and rebalance the group
+meanwhile.
 
 Mail is delivered asynchronously too: BullMQ jobs on Redis, `MAIL_QUEUE_CONCURRENCY` (5) workers per
 process, pooled SMTP (`SMTP_POOL`, `SMTP_MAX_CONNECTIONS` 5), 7 attempts with exponential backoff

@@ -10,6 +10,7 @@ import {
   OperationTimeoutException,
   ServiceUnavailableException,
 } from '@platform/common';
+import { register } from 'prom-client';
 import { catchError, defer, lastValueFrom } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -25,16 +26,10 @@ import {
 /** `heartbeat` is what kafkajs hands `eachMessage` (`undefined`: a context without one). */
 function kafkaContext(
   heartbeat: (() => Promise<void>) | undefined = () => Promise.resolve(),
+  topic = 'fixture.user-registered.v1',
 ): KafkaContext {
   const message = { key: 'k', value: {}, headers: {}, offset: '7' };
-  return new KafkaContext([
-    message as never,
-    0,
-    'fixture.user-registered.v1',
-    {} as never,
-    heartbeat,
-    {} as never,
-  ]);
+  return new KafkaContext([message as never, 0, topic, {} as never, heartbeat, {} as never]);
 }
 
 function executionContext(type: string, rpcContext: unknown): ExecutionContext {
@@ -228,6 +223,97 @@ describe('KafkaRetryInterceptor: one budget for all of a message, heartbeats mea
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  describe('kafka_consumer_abandoned_attempts', () => {
+    /** The gauge's value for `topic` (0 while the series does not exist). */
+    async function abandoned(topic: string): Promise<number> {
+      const metric = register.getSingleMetric('kafka_consumer_abandoned_attempts');
+      if (metric === undefined) return 0;
+      const { values } = await metric.get();
+      return values.find((sample) => sample.labels.topic === topic)?.value ?? 0;
+    }
+
+    it.each([
+      ['resolves', 'test.abandoned-resolves.v1', () => Promise.resolve('late')],
+      [
+        'rejects retriably',
+        'test.abandoned-rejects.v1',
+        () => Promise.reject(new ServiceUnavailableException('cassandra down')),
+      ],
+    ])(
+      'counts an attempt that outlasts the budget until it %s, and starts no further attempt',
+      async (_label, topic, settle) => {
+        let attempts = 0;
+        const next: CallHandler = {
+          handle: () =>
+            defer(
+              after(5_000, () => {
+                attempts += 1;
+                return settle();
+              }),
+            ),
+        };
+        const outcome = watch(
+          lastValueFrom(
+            new KafkaRetryInterceptor({ budgetMs: 1_000 }).intercept(
+              executionContext('rpc', kafkaContext(undefined, topic)),
+              next,
+            ),
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(outcome.error).toBeInstanceOf(OperationTimeoutException);
+        expect(await abandoned(topic)).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(3_999);
+        expect(await abandoned(topic)).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(attempts).toBe(1);
+        expect(await abandoned(topic)).toBe(0);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(attempts).toBe(1);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it('leaves the gauge at 0 for a handler that settles within the budget', async () => {
+      const topic = 'test.within-budget.v1';
+      const { next, attempts } = flakyHandler([new ServiceUnavailableException('blip')]);
+      const outcome = watch(
+        lastValueFrom(
+          new KafkaRetryInterceptor({ budgetMs: 1_000, minDelayMs: 1, maxDelayMs: 2 }).intercept(
+            executionContext('rpc', kafkaContext(undefined, topic)),
+            next,
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toEqual({ settled: true, value: 'ok' });
+      expect(attempts()).toBe(2);
+      expect(await abandoned(topic)).toBe(0);
+    });
+
+    it('counts nothing when the budget ends during a delay (no attempt is running)', async () => {
+      const topic = 'test.budget-in-delay.v1';
+      const next: CallHandler = {
+        handle: () =>
+          defer(after(500, () => Promise.reject(new ServiceUnavailableException('down')))),
+      };
+      const outcome = watch(
+        lastValueFrom(
+          new KafkaRetryInterceptor({
+            budgetMs: 1_000,
+            minDelayMs: 2_000,
+            maxDelayMs: 2_000,
+          }).intercept(executionContext('rpc', kafkaContext(undefined, topic)), next),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome.error).toBeInstanceOf(OperationTimeoutException);
+      expect(await abandoned(topic)).toBe(0);
+    });
+  });
+
   it('bounds a handler without retries (attempts: 1) too', async () => {
     const { next } = never();
     const outcome = watch(
@@ -310,6 +396,29 @@ describe('KafkaRetryInterceptor: one budget for all of a message, heartbeats mea
       const heartbeat = vi.fn(() =>
         Promise.reject(Object.assign(new Error('The group is rebalancing'), { type })),
       );
+      const ok: CallHandler = { handle: () => defer(after(10_000, () => Promise.resolve('ok'))) };
+      const outcome = watch(
+        lastValueFrom(
+          new KafkaRetryInterceptor().intercept(
+            executionContext('rpc', kafkaContext(heartbeat)),
+            ok,
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(outcome).toEqual({ settled: true, value: 'ok' });
+      expect(heartbeat).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ['UNKNOWN_MEMBER_ID', 'The coordinator is not aware of this member'],
+    ['FENCED_INSTANCE_ID', 'The broker rejected this static consumer since another consumer'],
+  ])(
+    'stops heartbeating after a %s rejection (the member is gone until it rejoins)',
+    async (type, message) => {
+      vi.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
+      const heartbeat = vi.fn(() => Promise.reject(Object.assign(new Error(message), { type })));
       const ok: CallHandler = { handle: () => defer(after(10_000, () => Promise.resolve('ok'))) };
       const outcome = watch(
         lastValueFrom(
