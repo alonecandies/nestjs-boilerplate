@@ -383,7 +383,10 @@ describe('DOC-1: only a database stopped part-way through the stacked history mu
 });
 
 describe('B1-9, B1-10 and B1-14: the migration lock budget, the lock_timeout precedence and the callers', () => {
-  /** Every non-spec source file under `apps/*\/src` and `domains/*\/src`: a comment in any service can drift. */
+  /**
+   * Every non-spec source file under `apps/*\/src` and `domains/*\/src`: a comment in any service can
+   * drift. The specs (`.spec`, `.int-spec`, `.e2e-spec`) are left out: a test title may quote a claim.
+   */
   const serviceSources = (): string[] => {
     const files: string[] = [];
     const walk = (dir: string): void => {
@@ -392,7 +395,7 @@ describe('B1-9, B1-10 and B1-14: the migration lock budget, the lock_timeout pre
         if (entry.isDirectory()) walk(path);
         else if (
           /\.[cm]?[jt]sx?$/.test(entry.name) &&
-          !/\.(spec|e2e-spec)\.[cm]?[jt]sx?$/.test(entry.name)
+          !/\.(spec|int-spec|e2e-spec)\.[cm]?[jt]sx?$/.test(entry.name)
         )
           files.push(path);
       }
@@ -456,7 +459,8 @@ describe('B1-9, B1-10 and B1-14: the migration lock budget, the lock_timeout pre
         service,
       ).toBe(true);
     }
-    expect(sources.filter((file) => /\.spec\.ts$/.test(file))).toEqual([]);
+    // Looser than the filter on purpose: any file ending in `spec.<ext>` (unit, int, e2e) is a spec.
+    expect(sources.filter((file) => /spec\.[cm]?[jt]sx?$/.test(file))).toEqual([]);
   });
 
   it('no doc or source comment says that only the gateway calls a service or reaches its port', () => {
