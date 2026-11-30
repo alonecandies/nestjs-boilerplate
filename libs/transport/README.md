@@ -144,9 +144,11 @@ send the same headers, so the edge also signs them:
   `@platform/config`, the TTL's maximum), however well signed: no gateway, old or new, signs one that long.
 - **Who is sent.** `callerContextFromCls` puts a user, tenant, roles and staff flag on an outgoing call only for a
   principal the process can vouch for: the one its own access-token verification wrote (`writePrincipal` marks it;
-  `isTokenVerified` in `@platform/common`), or, inside a gRPC call, the principal of that call (it names the incoming
-  caller's user). Any other principal (an event's actor, one set with `runWithPrincipal`) makes the call anonymous in
-  every mode, so what travels in plain headers is exactly what could be signed. The claims are computed once and used
+  `isTokenVerified` in `@platform/common`), or, inside a gRPC call, the principal `GrpcContextInterceptor` received on
+  that call: the same object, which the interceptor marks for that call. Any other principal (an event's actor, one set
+  with `runWithPrincipal`, even for the caller's own user with the same or other tenant, roles or staff flag, or the
+  principal of another call) makes the call anonymous in every mode, so what travels in plain headers is exactly what
+  could be signed. The claims are computed once and used
   for the headers and the assertion. An override sets only the request and correlation ids: its tenant, roles, staff
   flag and assertion are ignored, and a `userId` other than the vouched principal's makes the call anonymous. Each
   dropped principal or override logs a warning, at most once a minute per reason and without the user.
@@ -187,6 +189,9 @@ send the same headers, so the edge also signs them:
 - **Settings.** The `grpc` schema reads and parses each key (or `_FILE`) once per parse. At boot, `GrpcClientsModule`
   (module init) and `connectGrpcServer` hand the injected `grpc` namespace to `applyPrincipalAssertionConfig`, which
   builds the key objects, so a key that is not a P-256 key stops the boot instead of failing the first call.
+  One process holds one set: applying equal values again is a no-op, and applying different values throws (naming the
+  mode, TTL and key ids, never a key) and keeps the first, so a second app cannot silently relax the first one's
+  verification. `applyPrincipalAssertionConfig(undefined)` forgets the settings (an app closed, a spec reset).
   `principalAssertionSettings()` returns those; code that runs without either (unit specs) parses the environment
   once. `configurePrincipalAssertions(settings)` takes precedence while set (tests, or one process playing several
   roles).

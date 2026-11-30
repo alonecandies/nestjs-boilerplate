@@ -13,16 +13,17 @@ import { ClsService, ClsServiceManager } from 'nestjs-cls';
 import { register } from 'prom-client';
 import { defer, lastValueFrom, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
-import { RPC_CLS_KEYS } from '../context/transport-context.js';
 import { GRPC_METADATA_KEYS } from './grpc.constants.js';
 import { callerContextFromCls } from './grpc-caller-context.js';
 import { GrpcContextInterceptor } from './grpc-context.interceptor.js';
 import { createOutgoingMetadata, readIncomingMetadata } from './grpc-metadata.js';
 import {
+  applyPrincipalAssertionConfig,
   checkPrincipalAssertion,
   configurePrincipalAssertions,
   GRPC_PRINCIPAL_ASSERTIONS_TOTAL,
   type PrincipalAssertionSettings,
+  principalAssertionSettings,
   principalAssertionSettingsFrom,
   signPrincipalAssertion,
   verifyPrincipalAssertion,
@@ -274,24 +275,30 @@ describe('callerContextFromCls: the edge signs, a service forwards', () => {
     });
   });
 
-  it('inside a gRPC call it forwards the received bytes and never signs, even with a key', () => {
+  it('inside a gRPC call it forwards the received bytes and never signs, even with a key', async () => {
     configurePrincipalAssertions(signer);
     const received = signPrincipalAssertion(caller, signingKey, NOW);
-    cls.run(() => {
-      cls.set(CLS_PRINCIPAL, principal);
-      cls.set(
-        RPC_CLS_KEYS.CALLER,
-        readIncomingMetadata(createOutgoingMetadata({ ...caller, principalAssertion: received })),
-      );
+    // Served through GrpcContextInterceptor, which adopts the call's principal.
+    const interceptor = new GrpcContextInterceptor(cls);
+    const serve = <T>(metadata: Metadata, handler: () => T): Promise<T> => {
+      const context = {
+        getType: () => 'rpc',
+        getClass: () => ({ name: 'UsersController' }),
+        getHandler: () => ({ name: 'getUser' }),
+        switchToRpc: () => ({ getContext: () => metadata, getData: () => ({}) }),
+      } as unknown as ExecutionContext;
+      const next: CallHandler = { handle: () => defer(() => of(handler())) };
+      return lastValueFrom(interceptor.intercept(context, next)) as Promise<T>;
+    };
+    await serve(createOutgoingMetadata({ ...caller, principalAssertion: received }), () => {
       expect(callerContextFromCls(cls).principalAssertion).toBe(received);
       expect(callerContextFromCls(cls, { userId: generateId() })).not.toHaveProperty(
         'principalAssertion',
       );
     });
-    cls.run(() => {
-      // Plain headers only (an old gateway): nothing to forward, and no signature is minted.
-      cls.set(CLS_PRINCIPAL, principal);
-      cls.set(RPC_CLS_KEYS.CALLER, readIncomingMetadata(createOutgoingMetadata(caller)));
+    // Plain headers only (an old gateway): nothing to forward, and no signature is minted.
+    await serve(createOutgoingMetadata(caller), () => {
+      expect(callerContextFromCls(cls)).toHaveProperty('userId', userId);
       expect(callerContextFromCls(cls)).not.toHaveProperty('principalAssertion');
     });
   });
@@ -437,5 +444,87 @@ describe('principalAssertionSettingsFrom', () => {
       ),
     ).toEqual(['a.b.c']);
     expect(new Metadata().get('x-principal-assertion')).toEqual([]);
+  });
+});
+
+describe('applyPrincipalAssertionConfig: one set of settings per process', () => {
+  const pemOf = (key: KeyObject): string =>
+    key.type === 'private'
+      ? key.export({ type: 'pkcs8', format: 'pem' }).toString()
+      : key.export({ type: 'spki', format: 'pem' }).toString();
+  /** The `grpc` namespace's `principalAssertion`, as each boot path receives it (a fresh parse). */
+  const enforcing = () => ({
+    mode: 'enforce' as const,
+    ttlSec: 120,
+    signingKey: undefined,
+    publicKeys: [{ keyId: 'k1', pem: pemOf(edge.publicKey) }],
+  });
+
+  afterEach(() => applyPrincipalAssertionConfig(undefined));
+
+  it('is a no-op for equal settings: the same object, built once, and nothing logged', () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn');
+    applyPrincipalAssertionConfig(enforcing());
+    const built = principalAssertionSettings();
+
+    expect(() => applyPrincipalAssertionConfig(enforcing())).not.toThrow();
+
+    expect(principalAssertionSettings()).toBe(built);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('refuses different settings, naming what differs but no key, and keeps the first', () => {
+    applyPrincipalAssertionConfig(enforcing());
+    const built = principalAssertionSettings();
+    const off = { ...enforcing(), mode: 'off' as const };
+    const signing = {
+      ...enforcing(),
+      signingKey: { keyId: 'k2', pem: pemOf(other.privateKey) },
+      publicKeys: [{ keyId: 'k2', pem: pemOf(other.publicKey) }],
+    };
+
+    expect(() => applyPrincipalAssertionConfig(off)).toThrow(/mode enforce.*mode off/);
+    expect(() => applyPrincipalAssertionConfig({ ...enforcing(), ttlSec: 60 })).toThrow(
+      /ttl 120 s.*ttl 60 s/,
+    );
+    expect(() => applyPrincipalAssertionConfig(signing)).toThrow(
+      /signing key none, public keys k1.*signing key k2, public keys k2/,
+    );
+    expect(() => applyPrincipalAssertionConfig(signing)).not.toThrow(/BEGIN/);
+    expect(principalAssertionSettings()).toBe(built);
+  });
+
+  it('accepts other settings once undefined forgets the first (an app closed, a spec reset)', () => {
+    applyPrincipalAssertionConfig(enforcing());
+    applyPrincipalAssertionConfig(undefined);
+
+    applyPrincipalAssertionConfig({ ...enforcing(), mode: 'warn' });
+
+    expect(principalAssertionSettings().mode).toBe('warn');
+  });
+
+  it('records nothing from a first application that a bad key refused', () => {
+    expect(() =>
+      applyPrincipalAssertionConfig({
+        ...enforcing(),
+        publicKeys: [{ keyId: 'bad', pem: 'not a pem' }],
+      }),
+    ).toThrow(/GRPC_PRINCIPAL_PUBLIC_KEYS key "bad"/);
+
+    applyPrincipalAssertionConfig({ ...enforcing(), mode: 'warn' });
+
+    expect(principalAssertionSettings().mode).toBe('warn');
+  });
+
+  it('leaves configurePrincipalAssertions free to replace the settings (tests, several roles)', () => {
+    applyPrincipalAssertionConfig(enforcing());
+    const replaced = { mode: 'off', publicKeys: new Map() } as const;
+
+    configurePrincipalAssertions(replaced);
+    expect(principalAssertionSettings()).toBe(replaced);
+    configurePrincipalAssertions(undefined);
+
+    expect(principalAssertionSettings().mode).toBe('enforce');
   });
 });

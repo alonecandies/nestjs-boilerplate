@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Metadata } from '@grpc/grpc-js';
-import { Logger } from '@nestjs/common';
+import { type CallHandler, type ExecutionContext, Logger } from '@nestjs/common';
 import {
   CLS_PRINCIPAL,
   createPrincipal,
@@ -10,14 +10,15 @@ import {
   runWithPrincipal,
 } from '@platform/common';
 import { CLS_ID, ClsService, ClsServiceManager } from 'nestjs-cls';
+import { defer, lastValueFrom, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
-import { RPC_CLS_KEYS } from '../context/transport-context.js';
 import { createTestPrincipalSigner } from '../testing/test-principal-signer.js';
 import { GRPC_METADATA_KEYS } from './grpc.constants.js';
 import {
   callerContextFromCls,
   PRINCIPAL_ASSERTION_REUSE_WINDOW_MS,
 } from './grpc-caller-context.js';
+import { GrpcContextInterceptor } from './grpc-context.interceptor.js';
 import {
   createOutgoingMetadata,
   type RpcCallerContext,
@@ -188,34 +189,85 @@ describe('callerContextFromCls: a caller leaves only for a principal the process
       });
     });
   });
+});
 
-  it("inside a gRPC call it forwards the call's own principal, and no other", () => {
+describe('callerContextFromCls: inside a served gRPC call, only the principal received on it', () => {
+  const store = ClsServiceManager.getClsService(); // the store runWithPrincipal uses
+  const interceptor = new GrpcContextInterceptor(store);
+  const received = { userId, tenantId, roles: ['admin'], staff: false };
+  let warn: MockInstance<Logger['warn']>;
+
+  /** Serves one call carrying `metadata` through the real interceptor; resolves to `handler()`. */
+  const serve = <T>(metadata: Metadata, handler: () => T): Promise<T> => {
+    const context = {
+      getType: () => 'rpc',
+      getClass: () => ({ name: 'UsersController' }),
+      getHandler: () => ({ name: 'getUser' }),
+      switchToRpc: () => ({ getContext: () => metadata, getData: () => ({}) }),
+    } as unknown as ExecutionContext;
+    const next: CallHandler = { handle: () => defer(() => of(handler())) };
+    return lastValueFrom(interceptor.intercept(context, next)) as Promise<T>;
+  };
+  /** The caller keys this process would send on its own outgoing call, here and now. */
+  const sentHere = (): Record<string, unknown[]> =>
+    callerKeysOf(createOutgoingMetadata(callerContextFromCls(store)));
+
+  beforeEach(() => {
+    clock += 3_600_000;
+    vi.useFakeTimers({ toFake: ['Date'], now: clock });
+    warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     configurePrincipalAssertions({
       mode: 'off',
       signingKey: signer.signingKey,
       publicKeys: signer.publicKeys,
     });
-    const caller = { userId, tenantId, roles: ['admin'], staff: false };
-    const received = signer.metadata(caller);
-    const [assertion] = received.get(GRPC_METADATA_KEYS.PRINCIPAL_ASSERTION);
-    const store = ClsServiceManager.getClsService(); // the store runWithPrincipal uses
-    store.run(() => {
-      // What GrpcContextInterceptor writes: an unmarked principal adopted from the metadata.
-      store.set(RPC_CLS_KEYS.CALLER, readIncomingMetadata(received));
-      store.set(CLS_PRINCIPAL, createPrincipal(caller));
-      expect(callerKeysOf(createOutgoingMetadata(callerContextFromCls(store)))).toEqual({
-        ...anonymous,
-        [GRPC_METADATA_KEYS.USER_ID]: [userId],
-        [GRPC_METADATA_KEYS.TENANT_ID]: [tenantId],
-        [GRPC_METADATA_KEYS.USER_ROLES]: ['admin'],
-        [GRPC_METADATA_KEYS.PRINCIPAL_ASSERTION]: [assertion],
-      });
-      const other = runWithPrincipal(createPrincipal({ userId: generateId(), tenantId }), () =>
-        callerKeysOf(createOutgoingMetadata(callerContextFromCls(store))),
-      );
-      expect(other).toEqual(anonymous);
+  });
+  afterEach(() => {
+    configurePrincipalAssertions(undefined);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('forwards the principal the call carried, with the bytes it came with', async () => {
+    const metadata = signer.metadata(received);
+    const [assertion] = metadata.get(GRPC_METADATA_KEYS.PRINCIPAL_ASSERTION);
+    await expect(serve(metadata, sentHere)).resolves.toEqual({
+      ...anonymous,
+      [GRPC_METADATA_KEYS.USER_ID]: [userId],
+      [GRPC_METADATA_KEYS.TENANT_ID]: [tenantId],
+      [GRPC_METADATA_KEYS.USER_ROLES]: ['admin'],
+      [GRPC_METADATA_KEYS.PRINCIPAL_ASSERTION]: [assertion],
     });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another user', { userId: generateId(), tenantId, roles: ['admin'] }],
+    ['the same user and another tenant', { userId, tenantId: generateId(), roles: ['admin'] }],
+    ['the same user and other roles', { userId, tenantId, roles: ['owner'] }],
+    ['the same user and the staff flag', { userId, tenantId, roles: ['admin'], staff: true }],
+    ['the same user and the same claims (an equal copy)', { userId, tenantId, roles: ['admin'] }],
+  ])('runWithPrincipal with %s sends no caller and no assertion', async (_label, claims) => {
+    const sent = await serve(signer.metadata(received), () =>
+      runWithPrincipal(createPrincipal(claims), sentHere),
+    );
+    expect(sent).toEqual(anonymous);
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toMatch(/CLS principal/);
+  });
+
+  it('a principal received on another call is not vouched for on this one', async () => {
+    const earlier = await serve(signer.metadata(received), () =>
+      store.get<Principal>(CLS_PRINCIPAL),
+    );
+    const sent = await serve(signer.metadata(received), () => runWithPrincipal(earlier, sentHere));
+    expect(sent).toEqual(anonymous);
+  });
+
+  it("a token-verified principal of the caller's user is not vouched for inside a served call", async () => {
+    const verified = markTokenVerified(createPrincipal(received));
+    const sent = await serve(signer.metadata(received), () => runWithPrincipal(verified, sentHere));
+    expect(sent).toEqual(anonymous);
   });
 });
 
@@ -277,6 +329,27 @@ describe('callerContextFromCls: one signature per principal, not per call', () =
     ).toBe('valid');
     // The new one is reused in turn.
     vi.setSystemTime(clock + 11_000);
+    expect(assertionFor(principal)).toEqual(later);
+    expect(sign).toHaveBeenCalledTimes(2);
+  });
+
+  it('the reuse age is measured from the iat floored to the second, not from the sign instant', () => {
+    const principal = marked();
+    // Signed 999 ms into a second: its iat names the second's start, so that is where the age begins.
+    vi.setSystemTime(clock + 999);
+    const first = assertionFor(principal);
+    expect(sign).toHaveBeenCalledTimes(1);
+    // 5 s after the iat (4001 ms after signing): the last instant the window still reuses it.
+    vi.setSystemTime(clock + 5_000);
+    expect(assertionFor(principal)).toEqual(first);
+    expect(sign).toHaveBeenCalledTimes(1);
+    // 5001 ms after the iat but only 4002 ms after signing: an age from the sign instant would reuse.
+    vi.setSystemTime(clock + 5_001);
+    const later = assertionFor(principal);
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(later).not.toEqual(first);
+    // The new one begins at its own floored second: reused until 5 s after that iat.
+    vi.setSystemTime(clock + 10_000);
     expect(assertionFor(principal)).toEqual(later);
     expect(sign).toHaveBeenCalledTimes(2);
   });

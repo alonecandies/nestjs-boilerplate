@@ -462,12 +462,13 @@ assertion, such as the platform tenant) also fails `INVALID_PRINCIPAL` with no r
 service's log only, throttled like the outcome warnings.
 
 A process sends caller identity only for a principal it can vouch for: the one its own access-token verification
-wrote (`writePrincipal`), or, inside a gRPC call, the principal of that call. The edge signs exactly the claims it
-sends in plain headers, and a caller override can no longer change the tenant, roles or staff flag. The actor an event
-envelope names (anyone who can produce to Kafka writes `actorId`) and a principal set in code with `runWithPrincipal`
-are neither signed nor sent, even in the gateway: such a call is anonymous in every mode, so it is not trusted under
-`off` and refused under `enforce`. No Kafka consumer makes a gRPC call; one added later calls anonymously (a system
-method). The compose microservices stack and its topology smoke (`check-topology.ts`) run in `enforce`.
+wrote (`writePrincipal`), or, inside a gRPC call, the principal received on that call (the same object, not one that
+only names the same user). The edge signs exactly the claims it sends in plain headers, and a caller override can no
+longer change the tenant, roles or staff flag. The actor an event envelope names (anyone who can produce to Kafka
+writes `actorId`) and a principal set in code with `runWithPrincipal` are neither signed nor sent, even in the
+gateway: such a call is anonymous in every mode, so it is not trusted under `off` and refused under `enforce`. No
+Kafka consumer makes a gRPC call; one added later calls anonymously (a system method). The compose microservices
+stack and its topology smoke (`check-topology.ts`) run in `enforce`.
 
 Rollout, for a running deployment (mixed versions keep working at every step):
 

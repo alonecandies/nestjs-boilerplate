@@ -261,21 +261,56 @@ export function principalAssertionSettingsFrom(
 
 /** Built at boot from the configuration the app validated (`applyPrincipalAssertionConfig`). */
 let fromConfiguration: PrincipalAssertionSettings | undefined;
+/** The `grpc` namespace values `fromConfiguration` was built from, to compare a later application. */
+let appliedConfig: GrpcConfig['principalAssertion'] | undefined;
 /** Parsed lazily from the environment, only for code that runs without either boot path. */
 let fromEnvironment: PrincipalAssertionSettings | undefined;
 let override: PrincipalAssertionSettings | undefined;
+
+/** What a refusal names: the mode, the TTL and the key ids, never a PEM. */
+const describeConfig = (config: GrpcConfig['principalAssertion']): string =>
+  [
+    `mode ${config.mode}`,
+    `ttl ${config.ttlSec} s`,
+    `signing key ${config.signingKey?.keyId ?? 'none'}`,
+    `public keys ${config.publicKeys.map((key) => key.keyId).join(', ') || 'none'}`,
+  ].join(', ');
 
 /**
  * Builds this process's settings from the `grpc` namespace the app validated and injected. Called
  * at boot by `GrpcClientsModule` (module init) and `connectGrpcServer`, so a key that
  * `createPrivateKey` or `createPublicKey` refuses stops the boot instead of failing the first call.
- * The last call wins (every module of one process holds the same namespace); `undefined` forgets
- * the settings, so the lazy parse from the environment applies again.
+ *
+ * One process holds one set of settings. Applying equal values again (every boot path of one app
+ * reads the same namespace) is a no-op that keeps the settings already built; applying different
+ * values throws and keeps the first, because the slot is process-wide and a silent last-wins would
+ * let a second app relax the verification of the first (an `enforce` server turned `off`).
+ * `undefined` forgets the settings (an app closed, a spec reset), so the lazy parse from the
+ * environment applies again and the next application is accepted whatever it holds. A process
+ * that plays several roles on purpose uses `configurePrincipalAssertions`.
  */
 export function applyPrincipalAssertionConfig(
   config: GrpcConfig['principalAssertion'] | undefined,
 ): void {
-  fromConfiguration = config === undefined ? undefined : principalAssertionSettingsFrom(config);
+  if (config === undefined) {
+    fromConfiguration = undefined;
+    appliedConfig = undefined;
+    return;
+  }
+  if (appliedConfig !== undefined) {
+    if (isEqual(appliedConfig, config)) return;
+    throw new Error(
+      [
+        'The gRPC principal assertion settings are already applied in this process',
+        `(${describeConfig(appliedConfig)}) and differ from these (${describeConfig(config)}):`,
+        'one process holds one set. After closing the first app,',
+        'applyPrincipalAssertionConfig(undefined) forgets it;',
+        'a process playing several roles uses configurePrincipalAssertions.',
+      ].join(' '),
+    );
+  }
+  fromConfiguration = principalAssertionSettingsFrom(config);
+  appliedConfig = config;
 }
 
 /**
