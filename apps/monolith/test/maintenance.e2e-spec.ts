@@ -11,7 +11,7 @@
  * and a graphql-ws subscription connect and receive a push. Once it turns on, with no restart:
  * `markRead` is answered with the 503 problem and marks nothing, a push reaches no socket while
  * the Kafka push consumer's handler still resolves (through the real RPC pipeline, no dead
- * letter), the open subscription is closed (4403) at its next event, and new connections are
+ * letter, and the gateway's `pushToUser` returns rather than throws), the open subscription is closed (4403) at its next event, and new connections are
  * refused. While the switch throws (a feature-flag store that is down) it fails closed on the
  * sockets, with no unhandled rejection: a handshake and a message get the 503 problem, a push
  * reaches no socket and its handler resolves, and graphql-ws refuses (4403).
@@ -29,7 +29,7 @@ await vi.hoisted(async () => {
 import type { EventEmitter } from 'node:events';
 import { refreshTokenConfig } from '@domain/identity';
 import { TokenIssuer } from '@domain/identity/testing';
-import { notificationCreatedTrigger } from '@domain/notifications/api';
+import { NotificationsGateway, notificationCreatedTrigger } from '@domain/notifications/api';
 import { NOTIFICATION_CREATED_EVENT } from '@domain/notifications-contracts';
 import { JwtService } from '@nestjs/jwt';
 import { generateId } from '@platform/common';
@@ -189,6 +189,12 @@ describe('maintenance switched at run time on the WebSocket transports (monolith
   /** Through the Kafka consumer's full RPC pipeline (global enhancers, dead-letter filter). */
   const deliver = (event: ReturnType<typeof envelope>) =>
     e2e.consumers.deliver(NOTIFICATION_CREATED_EVENT.topic, event);
+  /**
+   * The gateway's `pushToUser`, watched (it still runs). A delivery that resolves with no dead
+   * letter does not prove the push returned: the consumer retries a throw in process, and the
+   * retry finds the dedupe key claimed and resolves. `restoreMocks` removes the spy per case.
+   */
+  const watchPushToUser = () => vi.spyOn(e2e.app.get(NotificationsGateway), 'pushToUser');
 
   beforeAll(async () => {
     // The boot boolean says off: only the function can switch maintenance on.
@@ -275,11 +281,15 @@ describe('maintenance switched at run time on the WebSocket transports (monolith
     });
 
     it("pushes to no socket, and the Kafka push consumer's handler still resolves", async () => {
+      const pushToUser = watchPushToUser();
+
       await expect(deliver(envelope())).resolves.toBeUndefined();
       await fence();
 
       expect(pushes.received).toHaveLength(1); // only the push from before the switch
       expect(e2e.consumers.deadLetters()).toEqual([]);
+      expect(pushToUser).toHaveBeenCalledOnce();
+      expect(pushToUser).toHaveReturnedTimes(1); // it returned: no throw hidden by the retry
     });
 
     it('closes the open subscription (4403) at its next event and delivers nothing', async () => {
@@ -325,11 +335,15 @@ describe('maintenance switched at run time on the WebSocket transports (monolith
     });
 
     it("pushes to no socket, and the Kafka push consumer's handler still resolves", async () => {
+      const pushToUser = watchPushToUser();
+
       await expect(deliver(envelope())).resolves.toBeUndefined();
       await fence();
 
       expect(pushes.received).toHaveLength(1); // only the push from before the switch
       expect(e2e.consumers.deadLetters()).toEqual([]);
+      expect(pushToUser).toHaveBeenCalledOnce();
+      expect(pushToUser).toHaveReturnedTimes(1); // it returned: no throw hidden by the retry
     });
 
     it('refuses a new graphql-ws connection (4403)', async () => {
