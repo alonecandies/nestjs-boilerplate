@@ -13,6 +13,19 @@ in CI. To move to a new immudb version, vendor the new file, update the sha256 i
 `test/strip-proto.spec.ts` and `IMMUDB_SERVER_VERSION`, regenerate, and re-run the int specs (error
 strings are pinned to the server version).
 
+## Migrations from several runners at once
+
+`runImmudbMigrations` (the migrate job, or every replica booting with `IMMUDB_RUN_MIGRATIONS=true`) is
+safe to run concurrently. Statements must be `CREATE TABLE|INDEX ... IF NOT EXISTS`; a runner whose
+statement loses to a concurrent one gets a `read-conflict` and runs it again (up to 5 times), and the
+retry is a no-op. Each file is then recorded in `immudb_migrations` in a read-write transaction. A
+`read-conflict` or `duplicate-key` on that commit means another runner wrote first, but not always this
+file's row: immudb 1.11.2 also tracks the catalog reads of the transaction, so a table or index that a
+concurrent runner creates meanwhile conflicts too. `record()` therefore retries in a new transaction (up
+to `IMMUDB_RECORD_ATTEMPTS`, 6, with 20 ms to 320 ms between them), which sees every committed write:
+the row is there (skipped), or the insert commits (applied). When the attempts are spent it throws the
+first error. `test/immudb-migrations.int-spec.ts` runs six runners at once over five fresh databases.
+
 ## Licences
 
 See `THIRD_PARTY_NOTICES.md`.

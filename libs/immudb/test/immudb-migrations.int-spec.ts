@@ -15,6 +15,9 @@ import { IMMUDB_TEST_IMAGE } from '../src/index.js';
 import { runImmudbMigrations } from '../src/migrations/immudb-migrations.js';
 
 const FIXTURES = join(import.meta.dirname, 'fixtures/migrations');
+/** Replicas booting together, each round on a fresh database (CI run 45467800186 lost one of two). */
+const RACE_RUNNERS = 6;
+const RACE_ROUNDS = 5;
 
 describe.skipIf(process.env['INTEGRATION'] !== '1')('immudb provisioning and migrations', () => {
   let container: StartedTestContainer | undefined;
@@ -96,17 +99,18 @@ describe.skipIf(process.env['INTEGRATION'] !== '1')('immudb provisioning and mig
     );
   });
 
-  it('survives two concurrent runs (replicas booting together)', async () => {
-    const cfg = configFor('mig_race');
+  it('survives concurrent runs (replicas booting together), round after round', async () => {
+    const files = ['fixture/001_kv.sql', 'fixture/002_kv_index.sql'];
     const sources = [{ name: 'fixture', dir: FIXTURES }];
-    const [a, b] = await Promise.all([
-      runImmudbMigrations(cfg, sources),
-      runImmudbMigrations(cfg, sources),
-    ]);
-    expect([...a.applied, ...b.applied].sort()).toEqual([
-      'fixture/001_kv.sql',
-      'fixture/002_kv_index.sql',
-    ]);
+    for (let round = 1; round <= RACE_ROUNDS; round++) {
+      const cfg = configFor(`mig_race_${round}`);
+      const runs = await Promise.all(
+        Array.from({ length: RACE_RUNNERS }, () => runImmudbMigrations(cfg, sources)),
+      );
+      // Each file is applied by exactly one runner and skipped by every other one.
+      expect(runs.flatMap((run) => run.applied).sort()).toEqual(files);
+      for (const run of runs) expect([...run.applied, ...run.skipped].sort()).toEqual(files);
+    }
   });
 
   it('migrates at boot when IMMUDB_RUN_MIGRATIONS=true', async () => {
