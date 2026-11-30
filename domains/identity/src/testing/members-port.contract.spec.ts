@@ -14,7 +14,8 @@ import { createInMemoryIdentityPersistence } from './in-memory-identity.js';
  * The gateway e2e binds `FakeMembersPort` where identity-service runs `ListMembersHandler`. The
  * same cases run against both, so a gateway e2e that passes against the fake would pass against
  * the real service: the missing principal, the refusals, the users:read gate and the staff
- * switch-in (its roles come from the token, never from a membership row).
+ * switch-in (its roles come from the token, never from a membership row), the join date on every
+ * row, and the keyset paging (`limit`, `cursor`, `nextCursor`).
  */
 
 interface Seed {
@@ -22,10 +23,15 @@ interface Seed {
   roles: TenantRole[];
 }
 
+interface Paging {
+  limit?: number;
+  cursor?: string;
+}
+
 interface Harness {
   /** Seeds the tenant's members; each display name differs from the email. */
   seed(tenantId: string, members: Seed[]): Promise<void>;
-  list(tenantId: string): Promise<MemberPage>;
+  list(tenantId: string, paging?: Paging): Promise<MemberPage>;
 }
 
 const emailOf = (userId: string) => `${userId}@example.com`;
@@ -54,7 +60,8 @@ function handlerHarness(): Harness {
         await p.memberships.insert({ tenantId, userId, roles, lastActiveAt: null });
       }
     },
-    list: (tenantId) => handler.execute(new ListMembersQuery(tenantId, 0)),
+    list: (tenantId, { limit = 0, cursor }: Paging = {}) =>
+      handler.execute(new ListMembersQuery(tenantId, limit, cursor)),
   };
 }
 
@@ -79,7 +86,8 @@ function fakeHarness(): Harness {
         identity.addMembership(tenantId, userId, roles);
       }
     },
-    list: (tenantId) => port.listMembers({ tenantId, limit: 0 }),
+    list: (tenantId, { limit = 0, cursor }: Paging = {}) =>
+      port.listMembers({ tenantId, limit, cursor }),
   };
 }
 
@@ -90,6 +98,7 @@ describe.each([
   const tenantId = generateId();
   const owner = generateId();
   const member = generateId();
+  const third = generateId();
   let harness: Harness;
 
   beforeEach(async () => {
@@ -102,7 +111,7 @@ describe.each([
 
   const as = (
     userId: string,
-    opts: { tenant?: string; roles?: TenantRole[]; staff?: boolean } = {},
+    opts: { tenant?: string; roles?: TenantRole[]; staff?: boolean; paging?: Paging } = {},
   ) =>
     runWithPrincipal(
       createPrincipal({
@@ -111,7 +120,7 @@ describe.each([
         roles: opts.roles ?? ['member'],
         staff: opts.staff ?? false,
       }),
-      () => harness.list(tenantId),
+      () => harness.list(tenantId, opts.paging),
     );
   const byId = (page: MemberPage) => new Map(page.items.map((m) => [m.userId, m]));
   const complete = (userId: string, roles: TenantRole[]) => ({
@@ -176,5 +185,43 @@ describe.each([
     const narrow = byId(await as(owner, { staff: true, roles: ['member'] }));
     expect(narrow.get(member)).toMatchObject(withheld(member));
     expect(narrow.get(owner)).toMatchObject(complete(owner, ['owner']));
+  });
+
+  it('every row carries its join date, a withheld co-member row too', async () => {
+    const page = await as(member, { roles: ['member'] });
+    expect(page.items).toHaveLength(2);
+    for (const item of page.items) expect(item.joinedAt).toBeInstanceOf(Date);
+  });
+
+  it('limit 0 is the default page: every member, no nextCursor', async () => {
+    const page = await as(owner, { roles: ['owner'] });
+    expect(page.items.map((m) => m.userId)).toEqual([owner, member].sort().reverse());
+    expect(page).not.toHaveProperty('nextCursor');
+  });
+
+  it('limit bounds a page and nextCursor resumes after it, newest id first', async () => {
+    await harness.seed(tenantId, [{ userId: third, roles: ['member'] }]);
+    const all = [owner, member, third].sort().reverse();
+    const first = await as(owner, { roles: ['owner'], paging: { limit: 2 } });
+    expect(first.items.map((m) => m.userId)).toEqual(all.slice(0, 2));
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const second = await as(owner, {
+      roles: ['owner'],
+      paging: { limit: 2, cursor: first.nextCursor! },
+    });
+    expect(second.items.map((m) => m.userId)).toEqual(all.slice(2));
+    expect(second).not.toHaveProperty('nextCursor');
+  });
+
+  it('a page that ends exactly on the last member has no nextCursor', async () => {
+    const page = await as(owner, { roles: ['owner'], paging: { limit: 2 } });
+    expect(page.items).toHaveLength(2);
+    expect(page).not.toHaveProperty('nextCursor');
+  });
+
+  it('422 INVALID_CURSOR for a cursor that is not one', async () => {
+    await expect(
+      as(owner, { roles: ['owner'], paging: { limit: 1, cursor: 'not-a-cursor' } }),
+    ).rejects.toMatchObject({ code: 'INVALID_CURSOR', httpStatus: 422 });
   });
 });
