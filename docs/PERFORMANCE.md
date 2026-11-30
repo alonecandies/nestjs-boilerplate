@@ -418,15 +418,18 @@ spent, whichever message it comes from, crashes the consumer: it disconnects, re
 last backoff (about 30 s) and rejoins the group. The later sleeps come close to the 30 s session
 timeout, so the coordinator can evict the member and rebalance the group meanwhile.
 
-kafkajs gives up at once, without counting, on an error named `TypeError`, `RangeError`,
+Among those errors (the error of each rethrown message, and each fetch, heartbeat or offset-commit
+error that is not a rebalance or an `UNKNOWN_MEMBER_ID` and that kafkajs does not recover from
+itself), kafkajs gives up at once, without counting, on one named `TypeError`, `RangeError`,
 `ReferenceError` or `SyntaxError`, on one marked `retriable: false` and on
 `KafkaJSNoBrokerAvailableError`. The consumer then crashes straight away and restarts only if the
 error at the root of the `cause` chain (the error itself when it has no `cause`) is marked
-`retriable: true`. An inner kafkajs retrier that runs out of retries on a lost connection or on
-`LEADER_NOT_AVAILABLE` throws `KafkaJSNumberOfRetriesExceeded`, which is marked `retriable: false`
-but has that retriable error at its root, so the consumer restarts. `GROUP_AUTHORIZATION_FAILED`
-after an ACL change has no retriable root, so the consumer stops for good, while the process and
-its readiness carry on, until the process is restarted.
+`retriable: true`. When a partition's leader stays unavailable, for example, the metadata refresh
+kafkajs runs to recover retries `LEADER_NOT_AVAILABLE` until its own retries run out and then
+throws `KafkaJSNumberOfRetriesExceeded`, which is marked `retriable: false` but has the retriable
+`LEADER_NOT_AVAILABLE` at its root, so the consumer restarts. `GROUP_AUTHORIZATION_FAILED` after
+an ACL change has no retriable root, so the consumer stops for good, while the process and its
+readiness carry on, until the process is restarted.
 
 Mail is delivered asynchronously too: BullMQ jobs on Redis, `MAIL_QUEUE_CONCURRENCY` (5) workers per
 process, pooled SMTP (`SMTP_POOL`, `SMTP_MAX_CONNECTIONS` 5), 7 attempts with exponential backoff
