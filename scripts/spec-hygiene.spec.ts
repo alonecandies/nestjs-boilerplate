@@ -54,6 +54,7 @@ const SLEEP_SPECS = [
   'domains/ai/src/application/commands/stream-message/stream-message.handler.spec.ts',
   'domains/ai/src/application/commands/send-message/send-message.handler.spec.ts',
   'libs/outbox/test/outbox-kafka-delivery.int-spec.ts',
+  'apps/monolith/test/ai-stream.e2e-spec.ts',
 ];
 
 /**
@@ -78,15 +79,23 @@ function section(file: string, opens: string): string {
 const ELAPSED_UPPER_BOUND =
   /(?:performance\.now\(\)|Date\.now\(\))\s*-\s*[\w.]+\s*\)\s*\.(?:toBeLessThan|toBeLessThanOrEqual)\(/;
 
-/** `await new Promise((resolve) => setTimeout(resolve, 20))` and the like: a fixed sleep. */
+/**
+ * `await new Promise((resolve) => setTimeout(resolve, 20))` and the like: a fixed sleep, with any
+ * name for the resolver and with or without braces around the body.
+ */
 const FIXED_SLEEP =
-  /new Promise(?:<[^>]*>)?\(\s*\(?\s*resolve\s*\)?\s*=>\s*setTimeout\(\s*resolve\s*,/;
+  /new Promise(?:<[^>]*>)?\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*\{?\s*setTimeout\(\s*\1\s*,/;
+
+/** `setTimeout` imported from `node:timers/promises` (named or through a namespace): a sleep. */
+const TIMERS_PROMISES_SLEEP =
+  /\bimport\s*(?:\{[^}]*\bsetTimeout\b[^}]*\}|\*\s*as\s+\w+)\s*from\s*['"](?:node:)?timers\/promises['"]/;
 
 /**
- * `listen(0, ...)`, then `address()`, then `close(`: the port is read from a listener that is then
- * released, so a parallel fork can take it before the caller binds it.
+ * `listen(0, ...)` or `listen({ port: 0, ... })`, then `address()`, then `close(`: the port is read
+ * from a listener that is then released, so a parallel fork can take it before the caller binds it.
  */
-const CLOSE_THEN_REBIND = /\.listen\(\s*0\b[\s\S]*?\.address\(\)[\s\S]*?\.close\(/;
+const CLOSE_THEN_REBIND =
+  /\.listen\(\s*(?:0\b|\{[^}]*\bport:\s*0\b)[\s\S]*?\.address\(\)[\s\S]*?\.close\(/;
 
 /**
  * The two Kafka container bootstraps: a container's advertised listener must name the host port
@@ -97,7 +106,68 @@ const FREE_PORT_ALLOWED = [
   'libs/transport/test/support/kafka-container.ts',
 ];
 
+/** Whether `text` sleeps a fixed time. */
+const sleepsFixed = (text: string): boolean =>
+  FIXED_SLEEP.test(text) || TIMERS_PROMISES_SLEEP.test(text);
+
+/**
+ * The files the close-then-rebind check reads: specs, anything under a test/ folder, and the
+ * shipped testing helpers (a package's `src/testing/` and `@platform/testing`).
+ */
+const scannedForPortReuse = (file: string): boolean =>
+  /\.(?:e2e-|int-)?spec\.ts$/.test(file) ||
+  /(?:^|\/)test\//.test(file) ||
+  /^(?:libs|domains)\/[^/]+\/src\/testing\//.test(file) ||
+  file.startsWith('libs/testing/src/');
+
 describe('spec hygiene (TEST-1)', () => {
+  it('the fixed-sleep rule catches every sleep form it names (planted)', () => {
+    const planted = {
+      arrowSleep: 'await new Promise((resolve) => setTimeout(resolve, 300));',
+      typedArrowSleep: 'await new Promise<void>((resolve) => setTimeout(resolve, 300));',
+      shortNameSleep: 'await new Promise((r) => setTimeout(r, 300));',
+      bracedSleep: 'await new Promise<void>((resolve) => {\n  setTimeout(resolve, 300);\n});',
+      bracedShortNameSleep: 'await new Promise((r) => { setTimeout(r, 300) });',
+      timersPromisesSleep:
+        "import { setTimeout as sleep } from 'node:timers/promises';\nawait sleep(300);",
+      timersPromisesBare: "import { setTimeout } from 'timers/promises';\nawait setTimeout(300);",
+      timersPromisesNamespace:
+        "import * as timers from 'node:timers/promises';\nawait timers.setTimeout(300);",
+    };
+    const missed = Object.entries(planted).filter(([, text]) => !sleepsFixed(text));
+    expect(missed.map(([form]) => form)).toEqual([]);
+    expect(sleepsFixed('await waitUntil(() => seen.length > 0);')).toBe(false);
+    expect(sleepsFixed("import { setImmediate } from 'node:timers/promises';")).toBe(false);
+  });
+
+  it('the close-then-rebind rule catches a numeric and an object-form port 0 (planted)', () => {
+    const numericListen = [
+      'server.listen(0, () => {',
+      '  const { port } = server.address() as AddressInfo;',
+      '  server.close(() => resolve(port));',
+      '});',
+    ].join('\n');
+    const objectListen = [
+      "server.listen({ port: 0, host: '127.0.0.1' }, () => {",
+      '  const { port } = server.address() as AddressInfo;',
+      '  server.close(() => resolve(port));',
+      '});',
+    ].join('\n');
+    expect(CLOSE_THEN_REBIND.test(numericListen)).toBe(true);
+    expect(CLOSE_THEN_REBIND.test(objectListen)).toBe(true);
+    expect(CLOSE_THEN_REBIND.test(objectListen.replace('port: 0', 'port: 8080'))).toBe(false);
+  });
+
+  it('the close-then-rebind check also reads the shipped testing helpers', () => {
+    expect(scannedForPortReuse('libs/transport/src/testing/free-port.ts')).toBe(true);
+    expect(scannedForPortReuse('libs/testing/src/realtime/free-port.ts')).toBe(true);
+    expect(scannedForPortReuse('libs/transport/src/kafka/kafka.module.ts')).toBe(false);
+  });
+
+  it('the ai-stream e2e is on the fixed-sleep list', () => {
+    expect(SLEEP_SPECS).toContain('apps/monolith/test/ai-stream.e2e-spec.ts');
+  });
+
   it('finds the inventoried specs (the paths below are not stale)', () => {
     for (const file of [...ELAPSED_BOUND_SPECS, ...SLEEP_SPECS]) {
       expect(() => read(file), file).not.toThrow();
@@ -128,7 +198,7 @@ describe('spec hygiene (TEST-1)', () => {
   });
 
   it('the absence and ordering checks of the inventoried specs wait for a signal, not a sleep', () => {
-    expect(SLEEP_SPECS.filter((file) => FIXED_SLEEP.test(read(file)))).toEqual([]);
+    expect(SLEEP_SPECS.filter((file) => sleepsFixed(read(file)))).toEqual([]);
   });
 
   it('the sections that order events next to inherent sleeps wait for a signal, not a sleep', () => {
@@ -148,7 +218,7 @@ describe('spec hygiene (TEST-1)', () => {
   it('no spec or test helper closes a port-0 listener to return its number', () => {
     const offenders = filesMatching((name) => name.endsWith('.ts')).filter(
       (file) =>
-        (/\.(?:e2e-|int-)?spec\.ts$/.test(file) || /(?:^|\/)test\//.test(file)) &&
+        scannedForPortReuse(file) &&
         !FREE_PORT_ALLOWED.includes(file) &&
         CLOSE_THEN_REBIND.test(read(file)),
     );

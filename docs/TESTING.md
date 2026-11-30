@@ -99,7 +99,9 @@ service container with `REDIS_URL=redis://localhost:6379`. Before the specs run,
 start (`node scripts/int-images.mjs` prints the list: the testcontainers Ryuk reaper every fork starts first,
 then the image constants: Citus, Cassandra, Kafka, immudb, RustFS, fake-gcs-server and Redis), so no `beforeAll`
 spends its hook timeout on a download. The Ryuk entry is the value of `RYUK_CONTAINER_IMAGE` when that variable
-is set and non-empty (a mirror, say), else the testcontainers default.
+is set and non-empty (a mirror, say), else the testcontainers default. When `TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX`
+is set and non-empty, the list prints each image that names no registry as testcontainers will pull it (the prefix
+put in front, Ryuk included), so the pre-pull fetches the mirror's copies; unset, the images print as written.
 
 ## Writing tests
 

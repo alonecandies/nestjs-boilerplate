@@ -383,6 +383,29 @@ describe('DOC-1: only a database stopped part-way through the stacked history mu
 });
 
 describe('B1-9, B1-10 and B1-14: the migration lock budget, the lock_timeout precedence and the callers', () => {
+  /** Every non-spec source file under `apps/*\/src` and `domains/*\/src`: a comment in any service can drift. */
+  const serviceSources = (): string[] => {
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+        const path = `${dir}/${entry.name}`;
+        if (entry.isDirectory()) walk(path);
+        else if (
+          /\.[cm]?[jt]sx?$/.test(entry.name) &&
+          !/\.(spec|e2e-spec)\.[cm]?[jt]sx?$/.test(entry.name)
+        )
+          files.push(path);
+      }
+    };
+    for (const folder of ['apps', 'domains']) {
+      for (const entry of readdirSync(join(root, folder), { withFileTypes: true })) {
+        if (entry.isDirectory() && existsSync(join(root, folder, entry.name, 'src')))
+          walk(`${folder}/${entry.name}/src`);
+      }
+    }
+    return files;
+  };
+
   const grpcCallers = (): string[] => {
     const packageReadmes = ['apps', 'domains', 'libs'].flatMap((folder) =>
       readdirSync(join(root, folder))
@@ -392,19 +415,54 @@ describe('B1-9, B1-10 and B1-14: the migration lock budget, the lock_timeout pre
     const docs = readdirSync(join(root, 'docs'))
       .filter((name) => name.endsWith('.md'))
       .map((name) => `docs/${name}`);
-    return [
-      'README.md',
-      ...docs,
-      ...packageReadmes,
-      'domains/billing/src/presentation/grpc/billing-grpc.controller.ts',
-    ];
+    return ['README.md', ...docs, ...packageReadmes, ...serviceSources()];
   };
 
+  /** The wording seen so far: "only the gateway calls it / can reach / reaches / can call", and "the only caller". */
+  const claimsOnlyGateway = (flatLowerText: string): boolean =>
+    /only the gateway (\([^)]*\) )?(calls|can call|reaches|can reach|is able to (call|reach))\b/.test(
+      flatLowerText,
+    ) || /the gateway is the only (caller|client|service that (calls|reaches))/.test(flatLowerText);
+
+  it.each([
+    'only the gateway calls it',
+    'only the gateway (rbac) can reach this port',
+    'only the gateway calls the service',
+    'only the gateway reaches it',
+    'only the gateway can call it',
+    'the gateway is the only caller',
+  ])('the only-the-gateway check matches "%s"', (claim) => {
+    expect(claimsOnlyGateway(claim)).toBe(true);
+  });
+
+  it.each([
+    'only the gateway and ai-service can reach this port',
+    'only the gateway and ai-service call the service',
+    'bun run dev:gateway # only the gateway (node --watch on the ts sources)',
+  ])('the only-the-gateway check leaves "%s" alone', (text) => {
+    expect(claimsOnlyGateway(text)).toBe(false);
+  });
+
+  it('the source scan reads every service, not one file', () => {
+    const sources = serviceSources();
+    for (const service of [
+      'apps/gateway/src',
+      'apps/identity-service/src',
+      'domains/billing/src',
+      'domains/files/src',
+    ]) {
+      expect(
+        sources.some((file) => file.startsWith(`${service}/`)),
+        service,
+      ).toBe(true);
+    }
+    expect(sources.filter((file) => /\.spec\.ts$/.test(file))).toEqual([]);
+  });
+
   it('no doc or source comment says that only the gateway calls a service or reaches its port', () => {
-    const stale = /only the gateway (\([^)]*\) )?(calls it|can reach)/;
     const hits = grpcCallers().flatMap((file) => {
       const text = flat(read(file).replace(/^\s*(\/\*\*|\*\/|\*|\/\/) ?/gm, '')).toLowerCase();
-      return stale.test(text) ? [file] : [];
+      return claimsOnlyGateway(text) ? [file] : [];
     });
     expect(hits).toEqual([]);
   });
