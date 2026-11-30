@@ -20,6 +20,7 @@ import {
 import type { MaintenanceModeSwitch } from './maintenance-mode.middleware.js';
 import { maintenanceProblem } from './maintenance-mode.middleware.js';
 import {
+  createFailClosedSwitchRead,
   createMaintenanceModeReader,
   MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS,
 } from './maintenance-mode.reader.js';
@@ -217,6 +218,75 @@ describe('createMaintenanceModeReader', () => {
       get.mockReturnValue(false);
       expect(read()).toBe(false);
       expect(get).toHaveBeenCalledTimes(3);
+    });
+  });
+});
+
+describe('createFailClosedSwitchRead', () => {
+  const throwing = (message: string) => (): MaintenanceModeSwitch => () => {
+    throw new Error(message);
+  };
+
+  it('reads the switch at every call: a value, a function, or none (off)', () => {
+    let mode: MaintenanceModeSwitch | undefined;
+    const read = createFailClosedSwitchRead(() => mode);
+
+    expect(read()).toBe(false);
+    mode = true;
+    expect(read()).toBe(true);
+    let on = false;
+    mode = () => on;
+    expect(read()).toBe(false);
+    on = true;
+    expect(read()).toBe(true);
+  });
+
+  it('a getter that throws reads on, as a switch function that throws does', () => {
+    const read = createFailClosedSwitchRead(() => {
+      throw new Error('lookup fault');
+    });
+
+    expect(read()).toBe(true);
+    expect(String(logError.mock.calls[0]?.[0])).toContain('lookup fault');
+  });
+
+  describe('fault log', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('logs under MaintenanceMode, at most once per window', () => {
+      const read = createFailClosedSwitchRead(throwing('flag store down'));
+
+      for (let i = 0; i < 50; i += 1) expect(read()).toBe(true);
+      expect(logError).toHaveBeenCalledTimes(1);
+      expect(String(logError.mock.calls[0]?.[0])).toBe(
+        'Maintenance switch unreadable, refusing WebSocket traffic as in maintenance: flag store down',
+      );
+      expect((logError.mock.contexts[0] as { context?: string }).context).toBe('MaintenanceMode');
+
+      vi.advanceTimersByTime(MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS - 1);
+      expect(read()).toBe(true);
+      expect(logError).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(read()).toBe(true);
+      expect(logError).toHaveBeenCalledTimes(2);
+    });
+
+    it('throttles per read: two reads of one faulty switch log once each', () => {
+      const first = createFailClosedSwitchRead(throwing('flag store down'));
+      const second = createFailClosedSwitchRead(throwing('flag store down'));
+
+      expect(first()).toBe(true);
+      expect(second()).toBe(true);
+      expect(first()).toBe(true);
+      expect(second()).toBe(true);
+
+      expect(logError).toHaveBeenCalledTimes(2);
     });
   });
 });

@@ -29,6 +29,22 @@ const logger = new Logger('MaintenanceMode');
  */
 export function createMaintenanceModeReader(moduleRef: ModuleRef): () => boolean {
   let found: { mode: MaintenanceModeSwitch | undefined } | undefined;
+  return createFailClosedSwitchRead(() => {
+    found ??= lookUpSwitch(moduleRef);
+    return found?.mode;
+  });
+}
+
+/**
+ * The fail-closed read every WebSocket entry point shares: `getSwitch` is called at every read and
+ * its switch read as `isMaintenanceEnabled` does. When either throws, the read answers on (the
+ * entry point refuses traffic as maintenance does) and never throws; the fault is logged under
+ * `MaintenanceMode` at most once per `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS` for this read.
+ * `createMaintenanceModeReader` is built on it; so is a switch handed in directly (graphql-ws).
+ */
+export function createFailClosedSwitchRead(
+  getSwitch: () => MaintenanceModeSwitch | undefined,
+): () => boolean {
   const reportFault = throttle(
     (error: unknown): void => {
       const reason = error instanceof Error ? error.message : String(error);
@@ -42,8 +58,7 @@ export function createMaintenanceModeReader(moduleRef: ModuleRef): () => boolean
   );
   return () => {
     try {
-      found ??= lookUpSwitch(moduleRef);
-      return isMaintenanceEnabled(found?.mode);
+      return isMaintenanceEnabled(getSwitch());
     } catch (error) {
       reportFault(error);
       return true;

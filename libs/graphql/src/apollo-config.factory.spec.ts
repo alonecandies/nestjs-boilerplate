@@ -269,6 +269,8 @@ describe('createApolloDriverConfig', () => {
       expect(close).toHaveBeenCalledExactlyOnceWith(4403, 'Forbidden');
       expect(logError).toHaveBeenCalledTimes(1); // one factory, one throttle window
       expect(logError.mock.calls[0]?.[0]).toContain('flag store down');
+      // The shared fail-closed read: the same logger context as every other WebSocket entry point.
+      expect((logError.mock.contexts[0] as { context?: string }).context).toBe('MaintenanceMode');
     });
 
     describe('an event of a subscription opened before maintenance began (onNext)', () => {

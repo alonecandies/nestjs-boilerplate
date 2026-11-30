@@ -1,18 +1,15 @@
 import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
 import type { ApolloDriverConfig } from '@nestjs/apollo';
-import { Logger } from '@nestjs/common';
 import type { BuildSchemaOptions } from '@nestjs/graphql';
 import {
+  createFailClosedSwitchRead,
   ErrorCode,
-  isMaintenanceEnabled,
-  MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS,
   type MaintenanceModeSwitch,
   maintenanceProblem,
 } from '@platform/common';
 import type { AppConfig, GraphqlConfig } from '@platform/config';
 import { createClientIpResolver } from '@platform/redis';
 import { type DocumentNode, GraphQLError, parse } from 'graphql';
-import { throttle } from 'lodash-es';
 import type { GraphqlWsAuthHandlers } from './auth/subscription-auth.js';
 import { isWsContext } from './context/gql-context.js';
 import {
@@ -44,7 +41,8 @@ export interface ApolloConfigDeps {
    * `MAINTENANCE_MODE`, read at run time): on, graphql-ws refuses new connections and operations
    * and closes a connection at its next event. A function is read at every check; one that
    * throws reads on (fails closed) and is logged at most once per
-   * `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS`, as `createMaintenanceModeReader` does. Unset → off.
+   * `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS`: the factory reads it through
+   * `createFailClosedSwitchRead`, the read `createMaintenanceModeReader` is built on. Unset → off.
    */
   maintenanceMode?: MaintenanceModeSwitch | undefined;
 }
@@ -64,9 +62,9 @@ export interface ApolloConfigDeps {
  *   maintenance mode on, `onConnect` closes the connection (4403) and `onSubscribe` answers a
  *   `SERVICE_UNAVAILABLE` error, like the 503 REST clients get; a subscription opened before
  *   maintenance began is closed (4403, as a refused `onConnect`) at its next event, which is not
- *   delivered. An idle connection stays open until its next event or operation, or its token's
- *   expiry. A switch function that throws reads on (the same 4403 and error, logged), never a
- *   4500 close.
+ *   delivered. An idle connection stays open until its next event or operation, until its token
+ *   expires or is revoked (4401), or until the client closes it. A switch function that throws
+ *   reads on (the same 4403 and error, logged), never a 4500 close.
  * - **Context**: a fresh set of DataLoaders per operation; over graphql-ws also the connection's
  *   `connectionSignal`, aborted when its socket closes.
  * - **Errors**: `formatGraphqlError`, for HTTP results and for subscription events (graphql-ws
@@ -78,7 +76,7 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
   const formatError = formatGraphqlError({ exposeInternal });
   const clientIp = createClientIpResolver(app.trustProxy);
   const connections = createGraphqlWsConnectionSignals();
-  const maintenanceOn = failClosedMaintenanceRead(deps.maintenanceMode);
+  const maintenanceOn = createFailClosedSwitchRead(() => deps.maintenanceMode);
   return {
     path: graphql.path,
     autoSchemaFile: graphql.schemaFile ?? true,
@@ -143,35 +141,6 @@ export function createApolloDriverConfig(deps: ApolloConfigDeps): ApolloDriverCo
         },
       },
     },
-  };
-}
-
-const maintenanceLogger = new Logger('MaintenanceMode');
-
-/**
- * Reads `mode` at every call, failing closed like `createMaintenanceModeReader`: a function that
- * throws reads on, so graphql-ws refuses the connection (4403) instead of closing it with 4500,
- * and the fault is logged at most once per `MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS`.
- */
-function failClosedMaintenanceRead(mode: MaintenanceModeSwitch | undefined): () => boolean {
-  const reportFault = throttle(
-    (error: unknown): void => {
-      const reason = error instanceof Error ? error.message : String(error);
-      maintenanceLogger.error(
-        `Maintenance switch unreadable, refusing WebSocket traffic as in maintenance: ${reason}`,
-        error instanceof Error ? error.stack : undefined,
-      );
-    },
-    MAINTENANCE_SWITCH_FAULT_LOG_INTERVAL_MS,
-    { trailing: false },
-  );
-  return () => {
-    try {
-      return isMaintenanceEnabled(mode);
-    } catch (error) {
-      reportFault(error);
-      return true;
-    }
   };
 }
 
