@@ -42,9 +42,13 @@ function registryOf(reference) {
 }
 
 /**
- * The reference as testcontainers (`ImageName.fromString(reference).string`) resolves it. Only the
- * hub prefix changes it: when TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX is set and the reference names no
- * registry, the prefix's registry (the whole prefix when it has none) and its path are put in front.
+ * The image testcontainers pulls for `reference`. When TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX is set
+ * and non-empty and the reference names no registry, this is
+ * `ImageName.fromString(reference).string`: the prefix's registry (the whole prefix when it has
+ * none) and its path are put in front, and a reference with neither tag nor digest gets
+ * `:latest`. Otherwise the reference is returned as written: the same string as `.string`, except
+ * for a reference with neither tag nor digest, which stays as written where `.string` adds
+ * `:latest` (docker pulls `:latest` for it, so the pre-pull fetches the same image).
  */
 function pulledAs(reference) {
   const prefix = process.env.TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX;
