@@ -6,7 +6,8 @@ import { toKafkaRedelivery } from './kafka-redelivery.js';
 /**
  * kafkajs' own consumer retrier (2.2.4, `retries: 0`), the one around `eachMessage`: the name of
  * the error it gives up with. `KafkaJSNumberOfRetriesExceeded` restarts the consumer, which
- * redelivers the message; `KafkaJSNonRetriableError` stops it for good.
+ * redelivers the message; `KafkaJSNonRetriableError` stops it for good unless the error at the
+ * root of its `cause` chain is marked `retriable: true`.
  */
 async function kafkajsGivesUpWith(error: unknown): Promise<string> {
   const createRetry = createRequire(import.meta.url)('kafkajs/src/retry/index.js') as (options: {

@@ -30,10 +30,10 @@ import { toKafkaRedelivery } from './kafka-redelivery.js';
  *   rebalance timeout), the offset is not committed and the error is handed back to kafkajs as
  *   `KafkaRetriableException` (`toKafkaRedelivery`, the original as `cause`). kafkajs does not
  *   redeliver every error: it stops the consumer for good on a `TypeError`, `RangeError`,
- *   `ReferenceError` or `SyntaxError`, or on `retriable: false`. The wrapper it retries, and
- *   restarts the consumer once those retries run out, so the message is redelivered. Nothing is
- *   lost; at worst it is processed again, which handlers tolerate by deduplicating on the
- *   envelope id.
+ *   `ReferenceError` or `SyntaxError`, or on `retriable: false`, unless the error at the root of
+ *   its `cause` chain is marked `retriable: true`. The wrapper it retries, and restarts the
+ *   consumer once those retries run out, so the message is redelivered. Nothing is lost; at worst
+ *   it is processed again, which handlers tolerate by deduplicating on the envelope id.
  * - Non-Kafka contexts are rethrown untouched.
  * - Transient failures reach it only after `KafkaRetryInterceptor` (applied by
  *   `@KafkaConsumerController()`) has retried them; replay the dead-letter topic with

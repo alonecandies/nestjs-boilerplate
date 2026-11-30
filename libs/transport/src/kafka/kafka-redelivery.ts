@@ -7,9 +7,10 @@ const FIRST_FRAME = /^\s+at /m;
  * The error a consumer hands back to kafkajs when it wants the message redelivered: a
  * `KafkaRetriableException` with the same message and the original as `cause`. kafkajs 2.2.4's
  * consumer retrier gives up at once on an error named `TypeError`, `RangeError`, `ReferenceError`
- * or `SyntaxError`, or one with `retriable: false`, and the consumer then disconnects for good. It
- * retries this one, re-running the uncommitted message, and once its retries run out it restarts
- * the consumer (`KafkaJSNumberOfRetriesExceeded`), which redelivers the message again. A
+ * or `SyntaxError`, or one with `retriable: false`, and the consumer then disconnects for good
+ * unless the error at the root of its `cause` chain is marked `retriable: true`. It retries this
+ * one, re-running the uncommitted message, and once its retries run out it restarts the consumer
+ * (`KafkaJSNumberOfRetriesExceeded`), which redelivers the message again. A
  * `KafkaRetriableException` is returned as is. Internal: not exported from the package.
  *
  * kafkajs logs only the rethrown error's `stack` ("Error when calling eachMessage"), so the
