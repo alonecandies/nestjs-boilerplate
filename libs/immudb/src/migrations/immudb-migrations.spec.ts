@@ -8,12 +8,8 @@ import { ImmudbSession } from '../client/immudb-session.js';
 import { ImmudbError } from '../errors/immudb.error.js';
 import { type ImmuServiceClient, TxMode } from '../generated/immudb/schema/schema.pb.js';
 import type { ImmudbRow } from '../immudb.types.js';
-import {
-  IMMUDB_RECORD_ATTEMPTS,
-  loadImmudbMigrations,
-  runImmudbMigrations,
-  splitImmudbSql,
-} from './immudb-migrations.js';
+import { loadImmudbMigrations, runImmudbMigrations, splitImmudbSql } from './immudb-migrations.js';
+import { IMMUDB_RECORD_ATTEMPTS } from './record-retry.js';
 
 function dirWith(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'immudb-mig-'));

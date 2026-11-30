@@ -17,14 +17,17 @@ strings are pinned to the server version).
 
 `runImmudbMigrations` (the migrate job, or every replica booting with `IMMUDB_RUN_MIGRATIONS=true`) is
 safe to run concurrently. Statements must be `CREATE TABLE|INDEX ... IF NOT EXISTS`; a runner whose
-statement loses to a concurrent one gets a `read-conflict` and runs it again (up to 5 times), and the
-retry is a no-op. Each file is then recorded in `immudb_migrations` in a read-write transaction. A
-`read-conflict` or `duplicate-key` on that commit means another runner wrote first, but not always this
-file's row: immudb 1.11.2 also tracks the catalog reads of the transaction, so a table or index that a
-concurrent runner creates meanwhile conflicts too. `record()` therefore retries in a new transaction (up
-to `IMMUDB_RECORD_ATTEMPTS`, 6, with 20 ms to 320 ms between them), which sees every committed write:
-the row is there (skipped), or the insert commits (applied). When the attempts are spent it throws the
-first error. `test/immudb-migrations.int-spec.ts` runs six runners at once over five fresh databases.
+statement loses to a concurrent one gets a `read-conflict` and runs it again (5 attempts in total), and
+the retry is a no-op. Each file is then recorded in `immudb_migrations` in a read-write transaction. A
+`duplicate-key` on its INSERT or a `read-conflict` on its commit means another runner wrote first, but
+not always this file's row: immudb 1.11.2 also tracks the catalog reads of the transaction, so a table
+or index that a concurrent runner creates meanwhile conflicts too. `record()` therefore retries in a new
+transaction (6 attempts in total, with 20 ms to 320 ms between them), which sees every committed write:
+the row is there (skipped), or the insert commits (applied). The failed transaction is already gone on
+the server (immudb 1.11.2 cancels and drops a transaction whose statement fails while it runs, and a
+failed commit ends it), so the rollback before a retry is only best-effort cleanup. When the attempts
+are spent it throws the first error. `test/immudb-migrations.int-spec.ts` runs six runners at once over
+five fresh databases.
 
 ## Licences
 

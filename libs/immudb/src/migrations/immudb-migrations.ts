@@ -8,6 +8,7 @@ import { ImmudbSession } from '../client/immudb-session.js';
 import { toImmudbError } from '../errors/immudb.error.js';
 import { type ImmuServiceClient, TxMode } from '../generated/immudb/schema/schema.pb.js';
 import type { ImmudbMigrationSource } from '../immudb.types.js';
+import { IMMUDB_RECORD_ATTEMPTS, recordBackoffMs } from './record-retry.js';
 
 export const IMMUDB_MIGRATIONS_TABLE = 'immudb_migrations';
 /** Taken from the application user: it may only SELECT and INSERT (append-only by privilege). */
@@ -158,11 +159,6 @@ function assertUnchanged(file: ImmudbMigrationFile, checksum: string): void {
   }
 }
 
-/** Transactions `record()` opens for one file before it rethrows the first conflict. */
-export const IMMUDB_RECORD_ATTEMPTS = 6;
-/** Wait before the n-th retry: 20 ms, doubling, capped at 320 ms (620 ms over five waits). */
-const recordBackoffMs = (retry: number): number => Math.min(20 * 2 ** (retry - 1), 320);
-
 /** One read-write transaction: `false` when the row is there, `true` when this insert commits. */
 async function recordOnce(
   session: ImmudbSession,
@@ -191,7 +187,9 @@ async function recordOnce(
     await mapped(session.commit(tx));
     return true;
   } catch (error) {
-    // A failed commit has ended the tx; a failed statement leaves it open on the session.
+    // Best-effort cleanup. In immudb 1.11.2 a failed commit ends the tx, and so does a statement
+    // that fails while it runs (a duplicate key): the server cancels the tx and drops it. Only a
+    // statement the server rejects before running it leaves the tx open on the session.
     await session.rollback(tx).catch(() => undefined);
     throw error;
   }
@@ -199,10 +197,11 @@ async function recordOnce(
 
 /**
  * Records `file` as applied; `false` when another runner recorded it first. A concurrent runner
- * surfaces as a `read-conflict` or `duplicate-key` on this commit, but the conflict is not always
- * on this file's row: any write a concurrent runner commits to the catalog this transaction read
- * also conflicts (immudb 1.11.2 tracks those reads). So each retry opens a new transaction, which
- * sees every write committed before it: the row is there (skip), or the insert commits (applied).
+ * surfaces as a `duplicate-key` on the INSERT or a `read-conflict` on the commit, but the conflict
+ * is not always on this file's row: any write a concurrent runner commits to the catalog this
+ * transaction read also conflicts (immudb 1.11.2 tracks those reads). So each retry opens a new
+ * transaction, which sees every write committed before it: the row is there (skip), or the insert
+ * commits (applied).
  */
 async function record(
   session: ImmudbSession,
