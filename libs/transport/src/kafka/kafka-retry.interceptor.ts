@@ -119,8 +119,11 @@ export function isRetriableKafkaHandlerError(error: unknown): boolean {
  *   at debug); after a rebalance-type, `UNKNOWN_MEMBER_ID` or `FENCED_INSTANCE_ID` rejection the
  *   heartbeats stop, and kafkajs rejoins (or fails) after the message. A context without the
  *   function (a unit fake) skips heartbeats.
- * With the dead-letter send deadline (5 s), one message holds its consumer for at most 45 s, well
- * within the session (heartbeats) and the 60 s rebalance timeout.
+ * With the dead-letter send deadline (5 s), one `eachMessage` invocation holds its consumer for at
+ * most 45 s, well within the session (heartbeats) and the 60 s rebalance timeout. That bounds one
+ * invocation, not one message: a message rethrown to kafkajs runs again in new invocations after
+ * kafkajs consumer retrier sleeps that send no heartbeat (docs/PERFORMANCE.md, "Retry, then
+ * dead-letter").
  *
  * Applied by `@KafkaConsumerController()` inside `KafkaContextInterceptor`, so every attempt shares
  * one nestjs-cls context. A no-op for non-Kafka contexts.

@@ -402,12 +402,19 @@ node --env-file=.env libs/transport/scripts/kafka-dlq-replay.mjs identity.user-r
 
 The 45 s bound covers one `eachMessage` invocation, not the life of a message. A message rethrown
 to kafkajs (the `'redeliver'` exit of `LedgerPostingConsumer`, a thrown `KafkaRetriableException`,
-or a dead-letter send past 5 s) goes through the kafkajs consumer retrier (`consumer.retry`: 8
-retries, backoff from 0.3 s roughly doubling up to 30 s). The retrier sleeps between retries
-without heartbeating, then runs the message again in a new invocation with its own 45 s bound;
-after the eighth retry fails, the consumer restarts and rejoins the group. The later sleeps come
-close to the 30 s session timeout, so the coordinator can evict the member and rebalance the group
-meanwhile.
+or a dead-letter send that fails or passes 5 s) goes through the kafkajs consumer retrier
+(`consumer.retry`: 8 retries, sleeps of about 0.3, 0.6, 1.2, 2.4, 4.8, 9.6, 19.2 and 30 s, with
+jitter). On each failure the retrier stops all of the consumer's fetchers, so every partition the
+process holds waits, sleeps without heartbeating, and restarts the fetch loop, which runs the
+message again in a new invocation with its own 45 s bound. The bound is fresh per invocation, but
+the retry count is not fresh per message: kafkajs 2.2.4 runs the whole fetch loop inside one
+retrier call, so the count and backoff build up across every error that escapes the loop (each
+rethrown message and each failed fetch) and a successful message does not reset them. They reset
+only when the consumer rejoins the group after a rebalance or an `UNKNOWN_MEMBER_ID` error, or
+restarts. A rethrown message can therefore sleep up to 30 s on its first failure. The failure that
+finds the 8 retries spent, whichever message it comes from, crashes the consumer: it disconnects,
+restarts after the last backoff (about 30 s) and rejoins the group. The later sleeps come close to
+the 30 s session timeout, so the coordinator can evict the member and rebalance the group meanwhile.
 
 Mail is delivered asynchronously too: BullMQ jobs on Redis, `MAIL_QUEUE_CONCURRENCY` (5) workers per
 process, pooled SMTP (`SMTP_POOL`, `SMTP_MAX_CONNECTIONS` 5), 7 attempts with exponential backoff
