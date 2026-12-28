@@ -7,6 +7,7 @@ import type { JobsOptions } from 'bullmq';
 export interface MailMessage<TTemplate extends string = string> {
   /** Recipient address. */
   to: string;
+  /** Plain text, sent as written: `{{…}}` in it is not filled in. */
   subject: string;
   /** File name (without `.hbs`) of a template in one of the registered template dirs. */
   template: TTemplate;

@@ -13,6 +13,13 @@ import {
 } from './mailer.constants.js';
 
 /**
+ * Context key that carries the subject. The mailer fills `{{key}}` in a subject from the context
+ * (`{{token}}` included), and subjects carry names that users choose. It does so in one pass, so a
+ * subject given as the value of the only placeholder arrives exactly as written.
+ */
+const SUBJECT_KEY = '__subject';
+
+/**
  * Result of `enqueue`: the BullMQ job id (derived from the idempotency key when one was given, also
  * when the mail was already enqueued and nothing was added).
  */
@@ -88,16 +95,18 @@ export class MailService {
 
   /**
    * Renders and sends right away, in this process. It throws on failure and has no retry.
-   * Default context (`appName`, `year`, `appUrl`) is merged under the caller's context.
+   * Default context (`appName`, `year`, `appUrl`) is merged under the caller's context. The subject
+   * is plain text, never a template.
    */
   async sendNow(mail: MailMessage | MailJobData): Promise<void> {
     await this.mailer.sendMail({
       to: mail.to,
-      subject: mail.subject,
+      subject: `{{{${SUBJECT_KEY}}}}`,
       template: mail.template,
       context: {
         ...defaultMailContext(this.cfg.from, new Date(), this.cfg.appUrl),
         ...mail.context,
+        [SUBJECT_KEY]: mail.subject,
       },
     });
   }

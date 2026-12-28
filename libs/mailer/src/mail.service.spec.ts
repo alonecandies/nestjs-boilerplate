@@ -234,9 +234,14 @@ describe('MailService.sendNow', () => {
 
     expect(mailer.sendMail).toHaveBeenCalledWith({
       to: 'jane@example.com',
-      subject: 'Reminder',
+      subject: '{{{__subject}}}',
       template: 'reminder',
-      context: { appName: 'Override', year: new Date().getUTCFullYear(), displayName: 'Jane' },
+      context: {
+        appName: 'Override',
+        year: new Date().getUTCFullYear(),
+        displayName: 'Jane',
+        __subject: 'Reminder',
+      },
     });
   });
 
@@ -304,6 +309,72 @@ describe('MailService.sendNow', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('MailService.sendNow subject (names that users choose)', () => {
+  /** The raw RFC 822 message the SMTP server would get for `subject`, and its `Subject` header. */
+  const deliver = async (subject: string): Promise<{ raw: string; subject: string }> => {
+    @Module({
+      imports: [
+        MailerModule.forRootAsync({
+          useFactory: () => ({
+            ...createMailerOptions(cfg, FIXTURE_TEMPLATE_DIRS),
+            transport: { streamTransport: true, buffer: true, newline: 'unix' },
+          }),
+        }),
+      ],
+    })
+    class TestMailModule {}
+    const app = await NestFactory.createApplicationContext(TestMailModule, { logger: false });
+    try {
+      const mailer = app.get(MailerService);
+      const send = vi.spyOn(mailer, 'sendMail');
+      await new MailService(createQueue(), mailer, cfg).sendNow({
+        to: 'jane@example.com',
+        subject,
+        template: 'greeting',
+        context: { name: 'Jane', token: 's3cret' },
+      });
+      const info = (await send.mock.results[0]?.value) as { message: Buffer };
+      const raw = info.message.toString('utf8');
+      // Unfold the header block, then decode the RFC 2047 words of a non-ASCII subject.
+      const headers = raw.slice(0, raw.indexOf('\n\n')).replaceAll(/\n[ \t]+/g, ' ');
+      const header = /^Subject: (.*)$/m.exec(headers)?.[1] ?? '';
+      const decoded = header
+        .replaceAll(/\?=\s+=\?/g, '?==?')
+        .replaceAll(/=\?UTF-8\?([QB])\?(.*?)\?=/gi, (_, encoding: string, text: string) =>
+          encoding.toUpperCase() === 'B'
+            ? Buffer.from(text, 'base64').toString('utf8')
+            : decodeURIComponent(
+                text.replaceAll('%', '=25').replaceAll('_', ' ').replaceAll('=', '%'),
+              ),
+        );
+      return { raw, subject: decoded };
+    } finally {
+      await app.close();
+    }
+  };
+
+  it.each([
+    '{{token}}',
+    '{{{token}}}',
+    '{{ name }}',
+    '{{appName}}',
+    '{{__subject}}',
+    '{Acme} & Co <R&D> "quoted" $& $1',
+    'Zoë’s café {{',
+  ])('sends %s as written', async (name) => {
+    expect((await deliver(`Ada invited you to ${name}`)).subject).toBe(
+      `Ada invited you to ${name}`,
+    );
+  });
+
+  it('cannot be split into more headers by line breaks in a name', async () => {
+    const { raw, subject } = await deliver('Acme\r\nBcc: eve@example.com\nX-Evil: 1\rmore');
+
+    expect(raw).not.toMatch(/^(Bcc|X-Evil|more)\b/m);
+    expect(subject).toBe('Acme Bcc: eve@example.com X-Evil: 1 more');
   });
 });
 
