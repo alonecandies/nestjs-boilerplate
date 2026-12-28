@@ -15,9 +15,9 @@
 ARG NODE_VERSION=24.21.0
 ARG BUN_VERSION=1.4.3
 ARG ALPINE_VERSION=3.24
-# The runtime base is pinned by its multi-arch index digest (resolved 2026-12-07), so a rebuild gets
+# The runtime base is pinned by its multi-arch index digest (resolved 2026-12-28), so a rebuild gets
 # the same Node and Debian packages. Bump it by hand: docs/RELEASING.md ("Base image digest").
-ARG DISTROLESS_IMAGE=gcr.io/distroless/nodejs24-debian13:nonroot@sha256:205ca5a5517c7c6177471aa27774daa918e87e291796688877eded3b01e3f8b6
+ARG DISTROLESS_IMAGE=gcr.io/distroless/nodejs24-debian13:nonroot@sha256:5fdb66b60fd1637afb585b529db7d4a3c58df77d6deecae93e6fb918844497fe
 
 # ---- bun binary donor ----------------------------------------------------------------------
 FROM oven/bun:${BUN_VERSION}-slim AS bun
