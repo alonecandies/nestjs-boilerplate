@@ -70,6 +70,7 @@
   "devDependencies": {
     "@platform/testing": "workspace:*",
     "@nestjs/testing": "catalog:",
+    "@nestjs-modules/mailer": "catalog:",
     "@types/lodash-es": "catalog:",
     "@types/passport-local": "catalog:",
     "drizzle-kit": "catalog:"

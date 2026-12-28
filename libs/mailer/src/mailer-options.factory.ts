@@ -5,7 +5,6 @@ import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.ad
 import type { MailConfig } from '@platform/config';
 import Handlebars from 'handlebars';
 import { pickBy } from 'lodash-es';
-import type { SendMailOptions } from 'nodemailer';
 import { MAIL_TEMPLATE_HELPERS } from './mail-template.helpers.js';
 import { MAIL_PARTIALS_DIR } from './mailer.constants.js';
 
@@ -99,10 +98,7 @@ export function createMailerOptions(
   registerMailPartials();
   return {
     transport,
-    // The mailer's typings type `defaults` as *transport* options (@types/nodemailer era), and
-    // nodemailer 10's bundled types keep message defaults separate, so a cast is needed.
-    // The runtime shape is what nodemailer expects.
-    defaults: { from: cfg.from } satisfies SendMailOptions as MailerOptions['defaults'],
+    defaults: { from: cfg.from },
     template: {
       // HandlebarsAdapter looks a name up in `dir`, then in every `dirs` entry, in order.
       dir: templateDirs[0],

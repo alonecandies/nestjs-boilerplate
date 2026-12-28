@@ -56,9 +56,8 @@ export class AppMailerModule {
       imports: [
         ConfigModule.forFeature(mailConfig),
         MailerModule.forRootAsync({
-          // `imports` is a REQUIRED key: the mailer's d.ts deep-imports `@nestjs/common/interfaces`,
-          // which Nest 12's exports map no longer resolves. It must list the config namespace
-          // anyway, so that `mailConfig.KEY` is injectable inside the mailer's own module.
+          // Must list the config namespace, so that `mailConfig.KEY` is injectable inside the
+          // mailer's own module.
           imports: [ConfigModule.forFeature(mailConfig)],
           inject: [mailConfig.KEY],
           useFactory: (cfg: MailConfig) => createMailerOptions(cfg, options.templateDirs),
